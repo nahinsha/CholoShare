@@ -50,7 +50,16 @@ INSTALLED_APPS = [
     'django.contrib.messages',
     'django.contrib.staticfiles',
     'rest_framework',
+    'rest_framework_simplejwt.token_blacklist',
+    'accounts.apps.AccountsConfig',
+    'vehicles.apps.VehiclesConfig',
+    'rides.apps.RidesConfig',
+    'safety.apps.SafetyConfig',
+    'notifications.apps.NotificationsConfig',
+    'adminops.apps.AdminopsConfig',
 ]
+
+AUTH_USER_MODEL = 'accounts.UserAccount'
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
@@ -103,6 +112,11 @@ REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
+}
+
+SIMPLE_JWT = {
+    'ROTATE_REFRESH_TOKENS': True,
+    'BLACKLIST_AFTER_ROTATION': True,
 }
 
 
