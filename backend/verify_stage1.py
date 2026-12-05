@@ -41,7 +41,9 @@ DELETE_ALLOWED = {
     'security_event', 'notification', 'otp_challenge', 'login_ip_state',
     'rate_limit_counter', 'gender_change_history',
 }
-APPEND_ONLY = {'admin_audit_log', 'ride_status_history'}
+APPEND_ONLY = {
+    'admin_audit_log', 'ride_status_history', 'emergency_completion_proposal_action',
+}
 TRIGGERS = {
     'trg_t1_user', 'trg_t1_vehicle', 'trg_t1_ride', 'trg_t1_pool', 'trg_t1_membership',
     'trg_t2_ride', 'trg_t2_pool', 'trg_t2_membership', 'trg_t2_complaint',

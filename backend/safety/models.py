@@ -45,6 +45,118 @@ class EmergencyReportRide(models.Model):
         indexes = [models.Index(fields=['ride_request_id'], name='ix_emergency_ride')]
 
 
+class EmergencyCompletionProposal(models.Model):
+    class Status(models.TextChoices):
+        PENDING = 'PENDING'
+        CONFIRMED = 'CONFIRMED'
+        WITHDRAWN = 'WITHDRAWN'
+        SYSTEM_CLOSED = 'SYSTEM_CLOSED'
+
+    class ActorType(models.TextChoices):
+        DRIVER = 'DRIVER'
+        PASSENGER = 'PASSENGER'
+        SYSTEM = 'SYSTEM'
+
+    pool_id = models.BigIntegerField()
+    ride_request_id = models.BigIntegerField()
+    driver_id = models.BigIntegerField()
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.PENDING)
+    proposed_at = models.DateTimeField(db_default=Now())
+    closed_at = models.DateTimeField(null=True, blank=True)
+    closed_by_type = models.CharField(max_length=9, choices=ActorType.choices, null=True, blank=True)
+    closed_by_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+        db_column='closed_by_user_id', related_name='closed_emergency_completion_proposals',
+    )
+    close_reason_code = models.CharField(max_length=32, null=True, blank=True)
+
+    class Meta:
+        db_table = 'emergency_completion_proposal'
+        indexes = [
+            models.Index(fields=['pool_id', 'ride_request_id'], name='ix_ecp_pool_ride'),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=Q(status__in=['PENDING', 'CONFIRMED', 'WITHDRAWN', 'SYSTEM_CLOSED']),
+                name='ck_ecp_status',
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(status='PENDING', closed_at__isnull=True, closed_by_type__isnull=True,
+                      closed_by_user__isnull=True, close_reason_code__isnull=True)
+                    | Q(status='CONFIRMED', closed_at__isnull=False, closed_by_type='PASSENGER',
+                        closed_by_user__isnull=False, close_reason_code__isnull=True)
+                    | Q(status='WITHDRAWN', closed_at__isnull=False, closed_by_type='DRIVER',
+                        closed_by_user__isnull=False, close_reason_code__isnull=True)
+                    | Q(status='SYSTEM_CLOSED', closed_at__isnull=False, closed_by_type='SYSTEM',
+                        closed_by_user__isnull=True, close_reason_code='RIDE_STATE_CHANGED')
+                ),
+                name='ck_ecp_closure',
+            ),
+            models.UniqueConstraint(
+                fields=['ride_request_id'], condition=Q(status='PENDING'), name='uq_ecp_pending_ride',
+            ),
+        ]
+
+
+class EmergencyCompletionProposalAction(models.Model):
+    class ActionType(models.TextChoices):
+        PROPOSED = 'PROPOSED'
+        PASSENGER_CONFIRMED = 'PASSENGER_CONFIRMED'
+        DRIVER_WITHDREW = 'DRIVER_WITHDREW'
+        SYSTEM_CLOSED = 'SYSTEM_CLOSED'
+
+    class ActorType(models.TextChoices):
+        DRIVER = 'DRIVER'
+        PASSENGER = 'PASSENGER'
+        SYSTEM = 'SYSTEM'
+
+    proposal = models.ForeignKey(
+        EmergencyCompletionProposal, on_delete=models.PROTECT,
+        db_column='proposal_id', related_name='actions',
+    )
+    action_sequence = models.BigIntegerField()
+    action_type = models.CharField(max_length=20, choices=ActionType.choices)
+    actor_type = models.CharField(max_length=9, choices=ActorType.choices)
+    actor_user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT,
+        db_column='actor_user_id', related_name='emergency_completion_proposal_actions',
+    )
+    reason_code = models.CharField(max_length=32, null=True, blank=True)
+    created_at = models.DateTimeField(db_default=Now())
+
+    class Meta:
+        db_table = 'emergency_completion_proposal_action'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['proposal', 'action_sequence'], name='uq_ecpa_proposal_sequence',
+            ),
+            models.UniqueConstraint(
+                fields=['proposal'], condition=Q(action_type='PROPOSED'),
+                name='uq_ecpa_proposed_action',
+            ),
+            models.UniqueConstraint(
+                fields=['proposal'],
+                condition=Q(action_type__in=['PASSENGER_CONFIRMED', 'DRIVER_WITHDREW', 'SYSTEM_CLOSED']),
+                name='uq_ecpa_terminal_action',
+            ),
+            models.CheckConstraint(condition=Q(action_sequence__gte=1), name='ck_ecpa_sequence'),
+            models.CheckConstraint(
+                condition=(
+                    Q(action_type='PROPOSED', action_sequence=1, actor_type='DRIVER', actor_user__isnull=False,
+                      reason_code__isnull=True)
+                    | Q(action_type='PASSENGER_CONFIRMED', action_sequence=2, actor_type='PASSENGER',
+                        actor_user__isnull=False, reason_code__isnull=True)
+                    | Q(action_type='DRIVER_WITHDREW', action_sequence=2, actor_type='DRIVER',
+                        actor_user__isnull=False, reason_code__isnull=True)
+                    | Q(action_type='SYSTEM_CLOSED', action_sequence=2, actor_type='SYSTEM',
+                        actor_user__isnull=True, reason_code='RIDE_STATE_CHANGED')
+                ),
+                name='ck_ecpa_actor_action',
+            ),
+        ]
+
+
 class DriverComplaint(models.Model):
     class Category(models.TextChoices):
         RUDE_OR_INAPPROPRIATE_BEHAVIOUR = 'RUDE_OR_INAPPROPRIATE_BEHAVIOUR'
