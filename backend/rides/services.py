@@ -86,8 +86,10 @@ def cancel_passenger_ride(ride_id, passenger_id, *, reason=None):
                 if pool is None:
                     return None, 'NOT_FOUND'
                 rides = list(_locked(RideRequest.objects.filter(
-                    poolmembership__pool_id=pool.pk,
-                ).order_by('pk').distinct()))
+                    pk__in=PoolMembership.objects.filter(
+                        pool_id=pool.pk,
+                    ).values('ride_request_id'),
+                ).order_by('pk')))
                 ride = next((item for item in rides if item.pk == ride_id), None)
             else:
                 ride = _locked(RideRequest.objects.filter(pk=ride_id)).first()
@@ -120,9 +122,10 @@ def cancel_passenger_ride(ride_id, passenger_id, *, reason=None):
             now = timezone.now()
             previous = ride.status
             ride.status = RideRequest.Status.CANCELLED
+            ride.interrupted_at = None
             ride.ended_at = now
             ride.updated_at = now
-            ride.save(update_fields=['status', 'ended_at', 'updated_at'])
+            ride.save(update_fields=['status', 'interrupted_at', 'ended_at', 'updated_at'])
             history_reason = reason.strip() if isinstance(reason, str) and reason.strip() else DEFAULT_PASSENGER_CANCELLATION_REASON
             RideStatusHistory.objects.create(
                 ride_request_id=ride.pk,
@@ -241,6 +244,11 @@ def unassign_driver_pool(pool_id, driver_id, *, reason, reject=False):
         if pool.status not in allowed:
             return None, 'CONFLICT'
         now = timezone.now()
+        # Account deletion already owns the shared driver unassignment workflow.
+        # Reuse it so ride history, membership closure, seat accounting and
+        # passenger notifications stay identical across both entry points.
+        from accounts.services import _unassign_pool
+
         _unassign_pool(pool, rides_by_id, driver=driver, reason=reason, now=now)
         from .matching import schedule_matching
         schedule_matching()

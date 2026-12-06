@@ -45,6 +45,17 @@ class EmergencyDetailPermission(BasePermission):
         )
 
 
+def _locked_pool_rides(pool_id, *, active_only=False):
+    memberships = PoolMembership.objects.filter(pool_id=pool_id)
+    if active_only:
+        memberships = memberships.filter(closed_at__isnull=True)
+    return list(RideRequest.objects.select_for_update(
+        no_key=True, of=('self',),
+    ).filter(
+        pk__in=memberships.values('ride_request_id'),
+    ).order_by('pk'))
+
+
 class EmergencyDetailView(APIView):
     """Return an emergency report only to its authorized participants."""
 
@@ -189,10 +200,7 @@ class EmergencyCreateView(APIView):
                 ).first()
                 if pool is None:
                     raise NotFound()
-                rides = list(RideRequest.objects.select_for_update(no_key=True, of=('self',)).filter(
-                    poolmembership__pool_id=pool.pk,
-                    poolmembership__closed_at__isnull=True,
-                ).order_by('pk').distinct())
+                rides = _locked_pool_rides(pool.pk, active_only=True)
                 memberships = list(PoolMembership.objects.select_for_update().filter(
                     pool_id=pool.pk,
                     closed_at__isnull=True,
@@ -211,11 +219,6 @@ class EmergencyCreateView(APIView):
                 )
                 for membership in memberships:
                     ride = rides_by_id[membership.ride_request_id]
-                    EmergencyReportRide.objects.create(
-                        emergency_report_id=report.pk,
-                        pool_id=pool.pk,
-                        ride_request_id=ride.pk,
-                    )
                     ride.status = RideRequest.Status.INTERRUPTED
                     ride.interrupted_at = now
                     ride.updated_at = now
@@ -228,6 +231,11 @@ class EmergencyCreateView(APIView):
                         actor_type=RideStatusHistory.ActorType.DRIVER,
                         changed_by_id=driver.pk,
                         reason=category,
+                    )
+                    EmergencyReportRide.objects.create(
+                        emergency_report_id=report.pk,
+                        pool_id=pool.pk,
+                        ride_request_id=ride.pk,
                     )
                     Notification.objects.create(
                         recipient_id=ride.passenger_id,
@@ -431,9 +439,7 @@ class EmergencyCompletionProposalConfirmView(APIView):
                 ).first()
                 if pool is None:
                     raise NotFound()
-                rides = list(RideRequest.objects.select_for_update(no_key=True, of=('self',)).filter(
-                    poolmembership__pool_id=pool.pk,
-                ).order_by('pk').distinct())
+                rides = _locked_pool_rides(pool.pk)
                 ride = next((item for item in rides if item.pk == proposal_ref['ride_request_id']), None)
                 if ride is None or ride.passenger_id != passenger.pk:
                     raise NotFound()
@@ -468,6 +474,7 @@ class EmergencyCompletionProposalConfirmView(APIView):
                     action_type=EmergencyCompletionProposalAction.ActionType.PASSENGER_CONFIRMED,
                     actor_type=EmergencyCompletionProposalAction.ActorType.PASSENGER,
                     actor_user_id=passenger.pk,
+                    created_at=now,
                 )
                 previous_status = ride.status
                 ride.status = RideRequest.Status.COMPLETED
@@ -542,9 +549,7 @@ class EmergencyCompletionProposalWithdrawView(APIView):
                 ).first()
                 if pool is None:
                     raise NotFound()
-                rides = list(RideRequest.objects.select_for_update(no_key=True, of=('self',)).filter(
-                    poolmembership__pool_id=pool.pk,
-                ).order_by('pk').distinct())
+                rides = _locked_pool_rides(pool.pk)
                 ride = next((row for row in rides if row.pk == proposal_ref['ride_request_id']), None)
                 if ride is None:
                     raise NotFound()
@@ -580,6 +585,7 @@ class EmergencyCompletionProposalWithdrawView(APIView):
                     action_type=EmergencyCompletionProposalAction.ActionType.DRIVER_WITHDREW,
                     actor_type=EmergencyCompletionProposalAction.ActorType.DRIVER,
                     actor_user_id=driver.pk,
+                    created_at=now,
                 )
         except IntegrityError as exc:
             raise ContractError('The proposal changed concurrently.', code='CONFLICT', status_code=409) from exc
@@ -666,9 +672,7 @@ class PassengerComplaintCreateView(APIView):
                 ).first()
                 if pool is None:
                     raise NotFound()
-                rides = list(RideRequest.objects.select_for_update(no_key=True, of=('self',)).filter(
-                    poolmembership__pool_id=pool.pk,
-                ).order_by('pk').distinct())
+                rides = _locked_pool_rides(pool.pk)
                 ride = next((row for row in rides if row.pk == ride_id), None)
                 if ride is None or ride.passenger_id != passenger.pk:
                     raise NotFound()

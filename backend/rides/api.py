@@ -462,23 +462,50 @@ class RideMarkPaidView(APIView):
             )
         try:
             with transaction.atomic():
-                ride = RideRequest.objects.select_for_update().filter(pk=ride_id).first()
-                if ride is None:
+                membership_ref = PoolMembership.objects.filter(
+                    ride_request_id=ride_id,
+                ).order_by('-joined_at', '-pk').values(
+                    'pk', 'pool_id', 'pool__vehicle_id', 'pool__driver_id',
+                ).first()
+                if membership_ref is None or membership_ref['pool__driver_id'] != request.user.pk:
                     raise NotFound()
-                membership = PoolMembership.objects.select_for_update().select_related('pool').filter(
-                    ride_request_id=ride.pk,
-                ).order_by('-joined_at', '-pk').first()
-                if membership is None or membership.pool.driver_id != request.user.pk:
+
+                vehicle = Vehicle.objects.select_for_update(no_key=True, of=('self',)).filter(
+                    pk=membership_ref['pool__vehicle_id'],
+                ).first()
+                if vehicle is None:
+                    raise NotFound()
+                driver = UserAccount.objects.select_for_update(no_key=True, of=('self',)).filter(
+                    pk=request.user.pk,
+                ).first()
+                if driver is None or driver.role != UserAccount.Role.DRIVER:
+                    raise NotFound()
+                pool = Pool.objects.select_for_update(no_key=True, of=('self',)).filter(
+                    pk=membership_ref['pool_id'],
+                    vehicle_id=vehicle.pk,
+                    driver_id=driver.pk,
+                ).first()
+                if pool is None:
+                    raise NotFound()
+                ride = RideRequest.objects.select_for_update(no_key=True, of=('self',)).filter(
+                    pk=ride_id,
+                ).first()
+                membership = PoolMembership.objects.select_for_update().filter(
+                    pk=membership_ref['pk'],
+                    pool_id=pool.pk,
+                    ride_request_id=ride_id,
+                ).first()
+                if ride is None or membership is None:
                     raise NotFound()
                 if ride.status != RideRequest.Status.COMPLETED:
                     raise ContractError('Only a completed ride can be marked paid.', code='CONFLICT', status_code=409)
                 if (
-                    access_mode(request.user) == TRIP_RESOLUTION
-                    and membership.pool.status not in {Pool.Status.STARTED, Pool.Status.INTERRUPTED}
+                    access_mode(driver) == TRIP_RESOLUTION
+                    and pool.status not in {Pool.Status.STARTED, Pool.Status.INTERRUPTED}
                 ):
                     raise NotFound()
                 if membership.payment_status == 'PAID':
-                    if membership.paid_by_driver_id == request.user.pk:
+                    if membership.paid_by_driver_id == driver.pk:
                         return success({
                             'ride_id': str(ride.pk),
                             'payment_status': 'PAID',
@@ -487,7 +514,7 @@ class RideMarkPaidView(APIView):
                     raise NotFound()
                 membership.payment_status = 'PAID'
                 membership.paid_at = timezone.now()
-                membership.paid_by_driver_id = request.user.pk
+                membership.paid_by_driver_id = driver.pk
                 membership.save(update_fields=['payment_status', 'paid_at', 'paid_by_driver_id'])
         except PoolMembership.DoesNotExist as exc:
             raise NotFound() from exc

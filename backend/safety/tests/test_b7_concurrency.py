@@ -54,10 +54,15 @@ class B7PostgreSQLConcurrencyTests(TransactionTestCase):
             password='local-only-B7-test-Password-91!', role=role, gender=gender,
         )
 
-    def ride(self, passenger):
+    def ride(self, passenger, *, matchable=False):
+        route = ({
+            'pickup_zone': 1,
+            'destination_zone': 2,
+        } if matchable else {})
         with transaction.atomic():
             ride = RideRequest.objects.create(
                 passenger=passenger, status='REQUESTED', seats=1,
+                **route,
                 pickup_lat='23.780000', pickup_lng='90.410000',
                 dest_lat='23.790000', dest_lng='90.420000',
                 pickup_address='B7 pickup', destination_address='B7 destination',
@@ -1449,3 +1454,435 @@ class B7PostgreSQLConcurrencyTests(TransactionTestCase):
                     cursor.execute('SET CONSTRAINTS trg_t4_history_pairing IMMEDIATE')
         self.seed_ride.refresh_from_db()
         self.assertEqual(self.seed_ride.status, 'REQUESTED')
+
+    def _active_service_pool(self, suffix):
+        from accounts.models import DriverProfile
+
+        driver = self.user(suffix, 'DRIVER', 'MALE')
+        UserAccount.objects.filter(pk=driver.pk).update(phone_verified_at=timezone.now())
+        DriverProfile.objects.create(user=driver, is_online=True)
+        vehicle = Vehicle.objects.create(
+            driver=driver, vehicle_type='PRIVATE_CAR', model_name=f'B7 service race {suffix}',
+            ac_type='AC', capacity=3,
+        )
+        passenger = self.user(suffix + 100, 'PASSENGER', 'FEMALE')
+        UserAccount.objects.filter(pk=passenger.pk).update(phone_verified_at=timezone.now())
+        ride = self.ride(passenger, matchable=True)
+        ride.refresh_from_db()
+        with transaction.atomic():
+            pool = Pool.objects.create(
+                vehicle_id=vehicle.pk, driver_id=driver.pk,
+                status='OPEN', capacity_snapshot=3, seats_taken=1,
+            )
+            ride.status = RideRequest.Status.MATCHED
+            ride.save(update_fields=['status'])
+            RideStatusHistory.objects.create(
+                ride_request=ride, pool=pool, from_status='REQUESTED', to_status='MATCHED',
+                actor_type='SYSTEM', changed_by=None,
+            )
+            membership = PoolMembership.objects.create(
+                pool=pool, ride_request=ride, seats=1,
+                subtotal_poisha=6000, discount_poisha=0, final_poisha=6000,
+            )
+            with connection.cursor() as cursor:
+                cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+                cursor.execute('SET CONSTRAINTS ALL DEFERRED')
+        return driver, vehicle, passenger, pool, ride, membership
+
+    def _matchable_waiting_ride(self, passenger):
+        ride = self.ride(passenger, matchable=True)
+        ride.refresh_from_db()
+        return ride
+
+    def _admin_suspend_client_call(self, admin, target):
+        from rest_framework.test import APIClient
+
+        client = APIClient()
+        client.force_authenticate(admin)
+        response = client.post(
+            f'/api/v1/admin/users/{target.pk}/suspend/',
+            {'reason': 'B7 concurrent suspension'}, format='json',
+        )
+        if response.status_code != 200:
+            raise AssertionError(f'Admin suspension API failed: {response.status_code} {response.data}')
+        return response.status_code
+
+    def test_s_a_admin_driver_suspension_races_with_production_driver_unassignment(self):
+        from rides.services import unassign_driver_pool
+
+        driver, _, _, pool, ride, membership = self._active_service_pool(401)
+        admin = UserAccount.objects.create_superuser(
+            phone='+8801700019401', full_name='B7 S-A Admin', password='local-S-A-Admin-pass-82!',
+        )
+        outcomes = self._run_pair(
+            lambda: unassign_driver_pool(pool.pk, driver.pk, reason='B7 S-A driver unassign'),
+            lambda: self._admin_suspend_client_call(admin, driver),
+        )
+
+        driver.refresh_from_db()
+        pool.refresh_from_db()
+        ride.refresh_from_db()
+        membership.refresh_from_db()
+        self.assertIsNotNone(driver.suspended_at)
+        self.assertEqual(pool.status, Pool.Status.UNASSIGNED)
+        self.assertEqual(ride.status, RideRequest.Status.REQUESTED)
+        self.assertIsNotNone(membership.closed_at)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_s_b_admin_passenger_suspension_races_with_production_passenger_cancellation(self):
+        from rides.services import cancel_passenger_ride
+
+        _, _, passenger, pool, ride, membership = self._active_service_pool(402)
+        admin = UserAccount.objects.create_superuser(
+            phone='+8801700019402', full_name='B7 S-B Admin', password='local-S-B-Admin-pass-82!',
+        )
+        outcomes = self._run_pair(
+            lambda: cancel_passenger_ride(ride.pk, passenger.pk),
+            lambda: self._admin_suspend_client_call(admin, passenger),
+        )
+
+        passenger.refresh_from_db()
+        pool.refresh_from_db()
+        ride.refresh_from_db()
+        membership.refresh_from_db()
+        self.assertIsNotNone(passenger.suspended_at)
+        self.assertEqual(ride.status, RideRequest.Status.CANCELLED)
+        self.assertIsNotNone(membership.closed_at)
+        self.assertEqual(pool.status, Pool.Status.CANCELLED)
+        self.assertEqual(pool.seats_taken, 0)
+        self.assertEqual(
+            RideStatusHistory.objects.filter(
+                ride_request=ride, to_status=RideRequest.Status.CANCELLED,
+            ).count(), 1,
+        )
+        self.assertEqual(len(outcomes), 2)
+
+    def test_passenger_cancellation_races_with_production_driver_unassignment(self):
+        from rides.services import cancel_passenger_ride, unassign_driver_pool
+
+        driver, _, passenger, pool, ride, membership = self._active_service_pool(408)
+        outcomes = self._run_pair(
+            lambda: cancel_passenger_ride(ride.pk, passenger.pk),
+            lambda: unassign_driver_pool(pool.pk, driver.pk, reason='B7 concurrent unassign'),
+        )
+
+        pool.refresh_from_db()
+        ride.refresh_from_db()
+        membership.refresh_from_db()
+        cancel_history_count = RideStatusHistory.objects.filter(
+            ride_request=ride, to_status=RideRequest.Status.CANCELLED,
+        ).count()
+        self.assertEqual(pool.seats_taken, 0)
+        self.assertIsNotNone(membership.closed_at)
+        if ride.status == RideRequest.Status.CANCELLED:
+            self.assertEqual(cancel_history_count, 1)
+            self.assertIn(pool.status, {Pool.Status.CANCELLED, Pool.Status.UNASSIGNED})
+        else:
+            self.assertEqual(ride.status, RideRequest.Status.REQUESTED)
+            self.assertEqual(pool.status, Pool.Status.UNASSIGNED)
+            self.assertEqual(membership.close_reason, PoolMembership.CloseReason.UNASSIGNED)
+            self.assertEqual(cancel_history_count, 0)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_passenger_deletion_races_with_production_matching_without_active_assignment(self):
+        from accounts.services import request_account_deletion
+        from rides.matching import match_ride
+
+        _, _, _, pool, _, _ = self._active_service_pool(403)
+        candidate = self.user(504, 'PASSENGER', 'FEMALE')
+        UserAccount.objects.filter(pk=candidate.pk).update(phone_verified_at=timezone.now())
+        waiting = self._matchable_waiting_ride(candidate)
+        outcomes = self._run_pair(
+            lambda: request_account_deletion(candidate.pk),
+            lambda: match_ride(waiting.pk),
+        )
+
+        candidate.refresh_from_db()
+        waiting.refresh_from_db()
+        self.assertEqual(candidate.status, UserAccount.Status.DELETION_PENDING)
+        self.assertFalse(PoolMembership.objects.filter(ride_request=waiting, closed_at__isnull=True).exists())
+        self.assertIn(waiting.status, {RideRequest.Status.REQUESTED, RideRequest.Status.CANCELLED})
+        pool.refresh_from_db()
+        self.assertEqual(pool.status, Pool.Status.OPEN)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_passenger_deletion_races_with_production_passenger_cancellation(self):
+        from accounts.services import request_account_deletion
+        from rides.services import cancel_passenger_ride
+
+        _, _, passenger, pool, ride, membership = self._active_service_pool(409)
+        outcomes = self._run_pair(
+            lambda: request_account_deletion(passenger.pk),
+            lambda: cancel_passenger_ride(ride.pk, passenger.pk),
+        )
+
+        passenger.refresh_from_db()
+        pool.refresh_from_db()
+        ride.refresh_from_db()
+        membership.refresh_from_db()
+        self.assertEqual(passenger.status, UserAccount.Status.DELETION_PENDING)
+        self.assertEqual(ride.status, RideRequest.Status.CANCELLED)
+        self.assertIsNotNone(membership.closed_at)
+        self.assertEqual(pool.seats_taken, 0)
+        self.assertEqual(
+            RideStatusHistory.objects.filter(
+                ride_request=ride, to_status=RideRequest.Status.CANCELLED,
+            ).count(), 1,
+        )
+        self.assertEqual(len(outcomes), 2)
+
+    def test_vehicle_suspension_races_with_production_matching_without_active_assignment(self):
+        from adminops.services import suspend_vehicle
+        from rides.matching import match_ride
+
+        _, vehicle, _, pool, _, _ = self._active_service_pool(404)
+        admin = UserAccount.objects.create_superuser(
+            phone='+8801700019404', full_name='B7 vehicle race Admin', password='local-vehicle-race-Admin-82!',
+        )
+        candidate = self.user(505, 'PASSENGER', 'FEMALE')
+        UserAccount.objects.filter(pk=candidate.pk).update(phone_verified_at=timezone.now())
+        waiting = self._matchable_waiting_ride(candidate)
+        outcomes = self._run_pair(
+            lambda: suspend_vehicle(vehicle.pk, admin=admin, reason='B7 matching race'),
+            lambda: match_ride(waiting.pk),
+        )
+
+        vehicle.refresh_from_db()
+        pool.refresh_from_db()
+        waiting.refresh_from_db()
+        self.assertEqual(vehicle.status, Vehicle.Status.SUSPENDED)
+        self.assertEqual(pool.status, Pool.Status.UNASSIGNED)
+        self.assertFalse(PoolMembership.objects.filter(ride_request=waiting, closed_at__isnull=True).exists())
+        self.assertEqual(waiting.status, RideRequest.Status.REQUESTED)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_passenger_suspension_races_with_production_matching_without_active_assignment(self):
+        from rides.matching import match_ride
+
+        _, _, _, pool, _, _ = self._active_service_pool(405)
+        passenger = self.user(506, 'PASSENGER', 'FEMALE')
+        UserAccount.objects.filter(pk=passenger.pk).update(phone_verified_at=timezone.now())
+        waiting = self._matchable_waiting_ride(passenger)
+        admin = UserAccount.objects.create_superuser(
+            phone='+8801700019405', full_name='B7 passenger race Admin', password='local-passenger-race-Admin-82!',
+        )
+        outcomes = self._run_pair(
+            lambda: self._admin_suspend_client_call(admin, passenger),
+            lambda: match_ride(waiting.pk),
+        )
+
+        passenger.refresh_from_db()
+        waiting.refresh_from_db()
+        pool.refresh_from_db()
+        self.assertIsNotNone(passenger.suspended_at)
+        self.assertFalse(PoolMembership.objects.filter(ride_request=waiting, closed_at__isnull=True).exists())
+        self.assertIn(waiting.status, {RideRequest.Status.REQUESTED, RideRequest.Status.CANCELLED})
+        self.assertEqual(pool.status, Pool.Status.OPEN)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_driver_deletion_races_with_production_pool_acceptance(self):
+        from accounts.services import request_account_deletion
+        from rides.services import accept_pool
+
+        driver, _, _, pool, ride, membership = self._active_service_pool(406)
+        outcomes = self._run_pair(
+            lambda: request_account_deletion(driver.pk),
+            lambda: accept_pool(pool.pk, driver.pk),
+        )
+
+        driver.refresh_from_db()
+        pool.refresh_from_db()
+        ride.refresh_from_db()
+        membership.refresh_from_db()
+        self.assertEqual(driver.status, UserAccount.Status.DELETION_PENDING)
+        self.assertEqual(pool.status, Pool.Status.UNASSIGNED)
+        self.assertEqual(ride.status, RideRequest.Status.REQUESTED)
+        self.assertIsNotNone(membership.closed_at)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_driver_deletion_races_with_production_acceptance_timeout(self):
+        from accounts.services import request_account_deletion
+        from rides.services import cancel_passenger_ride, expire_open_pools
+
+        # Retire the TransactionTestCase seed pool through the production
+        # workflow; the timeout service operates on every expired OPEN pool.
+        seed_ride, seed_outcome = cancel_passenger_ride(
+            self.seed_ride.pk, self.seed_passenger.pk,
+        )
+        self.assertEqual(seed_outcome, 'OK')
+        self.assertEqual(seed_ride.status, RideRequest.Status.CANCELLED)
+        driver, _, _, pool, ride, membership = self._active_service_pool(407)
+        expiration_time = timezone.now() + timedelta(minutes=6)
+        outcomes = self._run_pair(
+            lambda: request_account_deletion(driver.pk),
+            lambda: expire_open_pools(now=expiration_time),
+        )
+
+        driver.refresh_from_db()
+        pool.refresh_from_db()
+        ride.refresh_from_db()
+        membership.refresh_from_db()
+        self.assertEqual(driver.status, UserAccount.Status.DELETION_PENDING)
+        self.assertEqual(pool.status, Pool.Status.UNASSIGNED)
+        self.assertEqual(ride.status, RideRequest.Status.REQUESTED)
+        self.assertIsNotNone(membership.closed_at)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_driver_deletion_races_with_production_matching_booking(self):
+        from accounts.services import request_account_deletion
+        from rides.matching import match_ride
+
+        driver, _, _, pool, _, _ = self._active_service_pool(410)
+        candidate = self.user(511, 'PASSENGER', 'FEMALE')
+        UserAccount.objects.filter(pk=candidate.pk).update(phone_verified_at=timezone.now())
+        waiting = self._matchable_waiting_ride(candidate)
+        outcomes = self._run_pair(
+            lambda: request_account_deletion(driver.pk),
+            lambda: match_ride(waiting.pk),
+        )
+
+        driver.refresh_from_db()
+        pool.refresh_from_db()
+        waiting.refresh_from_db()
+        self.assertEqual(driver.status, UserAccount.Status.DELETION_PENDING)
+        self.assertEqual(pool.status, Pool.Status.UNASSIGNED)
+        self.assertFalse(PoolMembership.objects.filter(ride_request=waiting, closed_at__isnull=True).exists())
+        self.assertEqual(waiting.status, RideRequest.Status.REQUESTED)
+        self.assertEqual(len(outcomes), 2)
+
+    def test_s_c_paid_marking_api_races_with_production_interrupted_ride_cancellation(self):
+        from rest_framework.test import APIClient
+        from rides.services import cancel_passenger_ride
+
+        driver = self.user(611, 'DRIVER', 'MALE')
+        UserAccount.objects.filter(pk=driver.pk).update(phone_verified_at=timezone.now())
+        passenger_paid = self.user(612, 'PASSENGER', 'FEMALE')
+        passenger_cancel = self.user(613, 'PASSENGER', 'FEMALE')
+        vehicle = Vehicle.objects.create(
+            driver=driver, vehicle_type='PRIVATE_CAR', model_name='B7 S-C vehicle',
+            ac_type='AC', capacity=3,
+        )
+        first = self.ride(passenger_paid, matchable=True)
+        second = self.ride(passenger_cancel, matchable=True)
+        stamp = timezone.now()
+        with transaction.atomic():
+            pool = Pool.objects.create(
+                vehicle_id=vehicle.pk, driver_id=driver.pk,
+                status=Pool.Status.OPEN, capacity_snapshot=3, seats_taken=2,
+            )
+            memberships = []
+            for ride in (first, second):
+                ride.status = RideRequest.Status.MATCHED
+                ride.save(update_fields=['status'])
+                RideStatusHistory.objects.create(
+                    ride_request=ride, pool=pool,
+                    from_status=RideRequest.Status.REQUESTED,
+                    to_status=RideRequest.Status.MATCHED,
+                    actor_type=RideStatusHistory.ActorType.SYSTEM,
+                )
+                memberships.append(PoolMembership.objects.create(
+                    pool=pool, ride_request=ride, seats=1,
+                    subtotal_poisha=6000, discount_poisha=1200, final_poisha=4800,
+                ))
+
+            pool.status = Pool.Status.ACCEPTED
+            pool.save(update_fields=['status'])
+            for ride in (first, second):
+                ride.status = RideRequest.Status.ACCEPTED
+                ride.save(update_fields=['status'])
+                RideStatusHistory.objects.create(
+                    ride_request=ride, pool=pool,
+                    from_status=RideRequest.Status.MATCHED,
+                    to_status=RideRequest.Status.ACCEPTED,
+                    actor_type=RideStatusHistory.ActorType.DRIVER, changed_by=driver,
+                )
+
+            pool.status = Pool.Status.DRIVER_ARRIVED
+            pool.save(update_fields=['status'])
+            for ride in (first, second):
+                ride.status = RideRequest.Status.DRIVER_ARRIVED
+                ride.save(update_fields=['status'])
+                RideStatusHistory.objects.create(
+                    ride_request=ride, pool=pool,
+                    from_status=RideRequest.Status.ACCEPTED,
+                    to_status=RideRequest.Status.DRIVER_ARRIVED,
+                    actor_type=RideStatusHistory.ActorType.DRIVER, changed_by=driver,
+                )
+
+            pool.status = Pool.Status.STARTED
+            pool.save(update_fields=['status'])
+            for ride in (first, second):
+                ride.status = RideRequest.Status.STARTED
+                ride.save(update_fields=['status'])
+                RideStatusHistory.objects.create(
+                    ride_request=ride, pool=pool,
+                    from_status=RideRequest.Status.DRIVER_ARRIVED,
+                    to_status=RideRequest.Status.STARTED,
+                    actor_type=RideStatusHistory.ActorType.DRIVER, changed_by=driver,
+                )
+
+            first.status = RideRequest.Status.COMPLETED
+            first.ended_at = stamp
+            first.completion_flagged_at = stamp
+            first.completion_flag_code = 'LOCATION_UNVERIFIED'
+            first.save(update_fields=[
+                'status', 'ended_at', 'completion_flagged_at', 'completion_flag_code',
+            ])
+            RideStatusHistory.objects.create(
+                ride_request=first, pool=pool,
+                from_status=RideRequest.Status.STARTED,
+                to_status=RideRequest.Status.COMPLETED,
+                actor_type=RideStatusHistory.ActorType.DRIVER, changed_by=driver,
+            )
+            memberships[0].closed_at = stamp
+            memberships[0].close_reason = PoolMembership.CloseReason.COMPLETED
+            memberships[0].save(update_fields=['closed_at', 'close_reason'])
+
+            second.status = RideRequest.Status.INTERRUPTED
+            second.interrupted_at = stamp
+            second.save(update_fields=['status', 'interrupted_at'])
+            RideStatusHistory.objects.create(
+                ride_request=second, pool=pool,
+                from_status=RideRequest.Status.STARTED,
+                to_status=RideRequest.Status.INTERRUPTED,
+                actor_type=RideStatusHistory.ActorType.DRIVER, changed_by=driver,
+                reason='B7 S-C interrupted ride fixture',
+            )
+            pool.status = Pool.Status.INTERRUPTED
+            pool.seats_taken = 1
+            pool.save(update_fields=['status', 'seats_taken'])
+            with connection.cursor() as cursor:
+                cursor.execute('SET CONSTRAINTS ALL IMMEDIATE')
+                cursor.execute('SET CONSTRAINTS ALL DEFERRED')
+
+        def mark_paid_api():
+            with connection.cursor() as cursor:
+                cursor.execute("SET statement_timeout = '10s'")
+            client = APIClient()
+            client.force_authenticate(driver)
+            response = client.post(f'/api/v1/rides/{first.pk}/mark-paid/', {}, format='json')
+            if response.status_code != 200:
+                raise AssertionError(f'PAID API returned {response.status_code}: {response.data}')
+            return response.status_code
+
+        outcomes = self._run_pair(
+            mark_paid_api,
+            lambda: cancel_passenger_ride(second.pk, passenger_cancel.pk),
+        )
+
+        paid_result = next(result for result in outcomes if isinstance(result, int))
+        cancellation_result = next(result for result in outcomes if isinstance(result, tuple))
+        self.assertEqual(paid_result, 200)
+        self.assertEqual(cancellation_result[1], 'OK', cancellation_result)
+        memberships[0].refresh_from_db()
+        memberships[1].refresh_from_db()
+        first.refresh_from_db()
+        second.refresh_from_db()
+        pool.refresh_from_db()
+        self.assertEqual(first.status, RideRequest.Status.COMPLETED)
+        self.assertEqual(memberships[0].payment_status, 'PAID')
+        self.assertEqual(memberships[0].paid_by_driver_id, driver.pk)
+        self.assertEqual(second.status, RideRequest.Status.CANCELLED)
+        self.assertIsNotNone(memberships[1].closed_at)
+        self.assertEqual(pool.seats_taken, 0)
+        self.assertEqual(len(outcomes), 2)
