@@ -304,12 +304,22 @@ class RideAndPoolReadApiTests(TestCase):
     def test_restricted_driver_reads_only_qualifying_ride_and_cannot_poll_assignments(self):
         self.pool.status = Pool.Status.STARTED
         self.pool.save(update_fields=['status'])
-        self.ride.status = RideRequest.Status.STARTED
+        self.ride.status = RideRequest.Status.DRIVER_ARRIVED
         self.ride.save(update_fields=['status'])
         RideStatusHistory.objects.create(
             ride_request=self.ride,
             pool=self.pool,
             from_status=RideRequest.Status.ACCEPTED,
+            to_status=RideRequest.Status.DRIVER_ARRIVED,
+            actor_type=RideStatusHistory.ActorType.DRIVER,
+            changed_by=self.driver,
+        )
+        self.ride.status = RideRequest.Status.STARTED
+        self.ride.save(update_fields=['status'])
+        RideStatusHistory.objects.create(
+            ride_request=self.ride,
+            pool=self.pool,
+            from_status=RideRequest.Status.DRIVER_ARRIVED,
             to_status=RideRequest.Status.STARTED,
             actor_type=RideStatusHistory.ActorType.DRIVER,
             changed_by=self.driver,
