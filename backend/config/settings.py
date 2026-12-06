@@ -24,6 +24,7 @@ env = environ.Env(
     DJANGO_TIME_ZONE=(str, 'UTC'),
     DB_PORT=(int, 5432),
     DB_USE_MIGRATION_ROLE=(bool, False),
+    LOCATION_PROVIDER_MIN_INTERVAL_SECONDS=(int, 0),
 )
 env.read_env(PROJECT_ROOT / '.env')
 
@@ -36,6 +37,16 @@ SECRET_KEY = env('DJANGO_SECRET_KEY')
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = env('DJANGO_DEBUG')
+OTP_DELIVERY_MODE = env(
+    'CHOLOSHARE_OTP_DELIVERY_MODE', default='SIMULATED' if DEBUG else '',
+)
+OTP_DELIVERY_BACKEND = env(
+    'CHOLOSHARE_OTP_DELIVERY_BACKEND',
+    default='accounts.otp_delivery.DevelopmentConsoleOtpSink' if DEBUG else '',
+)
+OTP_DEVELOPMENT_SINK_ENABLED = env.bool(
+    'CHOLOSHARE_OTP_DEVELOPMENT_SINK_ENABLED', default=DEBUG,
+)
 
 ALLOWED_HOSTS = env('DJANGO_ALLOWED_HOSTS')
 
@@ -51,6 +62,7 @@ INSTALLED_APPS = [
     'django.contrib.staticfiles',
     'rest_framework',
     'rest_framework_simplejwt.token_blacklist',
+    'api.apps.ApiConfig',
     'accounts.apps.AccountsConfig',
     'vehicles.apps.VehiclesConfig',
     'rides.apps.RidesConfig',
@@ -65,6 +77,7 @@ MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
+    'api.middleware.RequestIdMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
@@ -110,14 +123,30 @@ DATABASES = {
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': (
-        'rest_framework_simplejwt.authentication.JWTAuthentication',
+        'api.authentication.VersionedJWTAuthentication',
     ),
+    'EXCEPTION_HANDLER': 'api.exceptions.contract_exception_handler',
 }
 
 SIMPLE_JWT = {
+    'ACCESS_TOKEN_LIFETIME': __import__('datetime').timedelta(minutes=15),
+    'REFRESH_TOKEN_LIFETIME': __import__('datetime').timedelta(days=7),
     'ROTATE_REFRESH_TOKENS': True,
     'BLACKLIST_AFTER_ROTATION': True,
 }
+
+REFRESH_COOKIE_NAME = env('REFRESH_COOKIE_NAME', default='cholo_refresh')
+
+# Provider endpoints and contact identity are intentionally deployment config.
+# No public endpoint or rate is assumed when these values are unset.
+NOMINATIM_BASE_URL = env('NOMINATIM_BASE_URL', default='')
+OSRM_BASE_URL = env('OSRM_BASE_URL', default='')
+LOCATION_PROVIDER_USER_AGENT = env('LOCATION_PROVIDER_USER_AGENT', default='')
+LOCATION_PROVIDER_MIN_INTERVAL_SECONDS = env('LOCATION_PROVIDER_MIN_INTERVAL_SECONDS', default=0)
+LOCATION_PROVIDER_APPROVED_FOR_PRODUCTION = env.bool('LOCATION_PROVIDER_APPROVED_FOR_PRODUCTION', default=False)
+# JSON object: zone IDs "0", "1", "2", each with latitude/longitude.
+# Values must be supplied from approved coordinates; no defaults are guessed.
+PHASE1_ZONE_CENTERS_JSON = env('PHASE1_ZONE_CENTERS_JSON', default='')
 
 
 # Password validation
@@ -149,6 +178,9 @@ TIME_ZONE = env('DJANGO_TIME_ZONE')
 USE_I18N = True
 
 USE_TZ = True
+
+CSRF_COOKIE_SECURE = True
+CSRF_COOKIE_SAMESITE = 'Lax'
 
 
 # Static files (CSS, JavaScript, Images)
