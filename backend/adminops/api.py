@@ -402,7 +402,6 @@ class AdminEmergencyResolveView(APIView):
                     target_id=report.pk,
                     reason=reason,
                     metadata={'previous_status': 'OPEN', 'new_status': 'RESOLVED'},
-                    emergency_report=report,
                 )
         except EmergencyReport.DoesNotExist as exc:
             raise NotFound() from exc

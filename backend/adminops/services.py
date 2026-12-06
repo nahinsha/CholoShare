@@ -237,7 +237,7 @@ def suspend_user(user_id, *, admin, reason):
             pool.seats_taken = sum(item.seats for item in active_memberships)
             from rides.api import _project_pool_status
             pool_rides = [
-                rides_by_id[item.ride_request_id]
+                rides_by_id[item['ride_request_id']]
                 for item in PoolMembership.objects.filter(pool_id=pool.pk).values('ride_request_id')
                 if item['ride_request_id'] in rides_by_id
             ]
