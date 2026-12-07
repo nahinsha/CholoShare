@@ -32,7 +32,7 @@ from api.permissions import (
     qualifying_ride_queryset,
 )
 from api.responses import success
-from api.tokens import clear_refresh_cookie, issue_session, rotate_refresh, set_refresh_cookie, validate_registration_token
+from api.tokens import blacklist_session, clear_refresh_cookie, issue_session, refresh_for_logout, rotate_refresh, set_refresh_cookie, validate_registration_token
 from .models import DriverProfile, LoginIpState, OtpChallenge
 from .otp import OtpDeliveryUnavailable, OtpRateLimited, request_challenge, verify_challenge
 from .services import (
@@ -295,7 +295,12 @@ class OtpRequestView(APIView):
             raise
         except OtpDeliveryUnavailable:
             raise
-        return success({'operation_handle': handle}, status=201)
+        return success({
+            'operation_handle': handle,
+            # Deployment-wide configuration; this is identical for eligible
+            # and ineligible opaque operation handles.
+            'delivery_mode': settings.OTP_DELIVERY_MODE,
+        }, status=201)
 
 
 class OtpVerifyView(APIView):
@@ -396,10 +401,17 @@ class RefreshView(APIView):
         raw = request.COOKIES.get(settings.REFRESH_COOKIE_NAME)
         if not raw:
             raise AuthenticationFailed('The refresh session is invalid.')
-        user, access, rotated = rotate_refresh(raw)
-        # A current-account check prevents refresh from widening a restricted mode.
-        if not user.is_active or access_mode(user) == BLOCKED:
-            raise AuthenticationFailed('The refresh session is invalid.')
+        try:
+            user, access, rotated = rotate_refresh(raw)
+            # A current-account check prevents refresh from widening a restricted mode.
+            if not user.is_active or access_mode(user) == BLOCKED:
+                raise AuthenticationFailed('The refresh session is invalid.')
+        except AuthenticationFailed as exc:
+            raise ContractError(
+                'The refresh session is invalid.',
+                code='UNAUTHENTICATED',
+                status_code=401,
+            ) from exc
         response = success({'access_token': access})
         set_refresh_cookie(response, rotated)
         set_csrf_cookie(response, request)
@@ -421,13 +433,18 @@ class LogoutView(APIView):
         raw = request.COOKIES.get(settings.REFRESH_COOKIE_NAME)
         if raw:
             try:
-                refresh = RefreshToken(raw)
+                refresh = refresh_for_logout(raw)
                 user_id = refresh[api_settings.USER_ID_CLAIM]
                 user = UserAccount.objects.filter(
                     **{api_settings.USER_ID_FIELD: user_id}
                 ).first()
                 if user and refresh.get('token_version') == user.token_version:
-                    refresh.blacklist()
+                    with transaction.atomic():
+                        user = UserAccount.objects.select_for_update().get(pk=user.pk)
+                        if refresh.get('token_version') == user.token_version:
+                            # Serialize logout with refresh rotation so a racing
+                            # refresh cannot leave this device session active.
+                            blacklist_session(refresh, user)
             except TokenError:
                 pass
         response = Response(status=status.HTTP_204_NO_CONTENT)
@@ -698,7 +715,11 @@ class DriverAvailabilityOnlineView(APIView):
                     code='VALIDATION_ERROR',
                     fields={field: [f'Must be numeric and between {low} and {high}.']},
                 )
-        set_driver_availability(request.user.pk, online=True)
+        set_driver_availability(
+            request.user.pk,
+            online=True,
+            location=(request.data['latitude'], request.data['longitude']),
+        )
         return success({'availability': 'ONLINE'})
 
 

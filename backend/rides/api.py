@@ -13,9 +13,16 @@ from api.exceptions import ContractError
 from api.permissions import ContractAccessPermission, FULL, TRIP_RESOLUTION, access_mode, can_resolve_ride
 from api.responses import success
 from accounts.services import start_deletion_grace_if_resolved_locked
-from .creation import RideCreationUnavailable, RidePointOutsideCorridor, create_ride_request
+from .creation import (
+    RideCreationUnavailable, RidePointOutsideCorridor, RideRoutingUnavailable,
+    RideServiceAreaUnavailable, create_ride_request, estimate_fare_distance,
+    estimate_ride_distance,
+)
+from .matching import fare_poisha
+from .phase2 import is_phase2
 from .services import accept_pool, cancel_passenger_ride, unassign_driver_pool
 from .models import Pool, PoolMembership, RideRequest, RideStatusHistory
+from .location_services import completion_location_flag
 from vehicles.models import Vehicle
 
 
@@ -82,8 +89,9 @@ class RideCreateView(APIView):
                 fields['ac_preference'] = ['Choose ANY, AC, or NON_AC for PRIVATE_CAR.']
         elif ac_preference != 'NOT_APPLICABLE':
             fields['ac_preference'] = ['AC preference must be NOT_APPLICABLE for this vehicle preference.']
-        if request.data.get('pool_preference') != 'ANY':
-            fields['pool_preference'] = ['Only ANY is available in MVP.']
+        pool_preference = request.data.get('pool_preference')
+        if pool_preference != 'ANY':
+            fields['pool_preference'] = ['Only the supported ANY option is available.']
         method = request.data.get('payment_method')
         if not isinstance(method, str) or method not in {'CASH', 'BKASH', 'NAGAD'}:
             fields['payment_method'] = ['Choose CASH, BKASH, or NAGAD.']
@@ -100,7 +108,7 @@ class RideCreateView(APIView):
                 seats=seats,
                 vehicle_preference=vehicle_preference,
                 ac_preference=ac_preference,
-                pool_preference='ANY',
+                pool_preference=pool_preference,
                 payment_method=method,
                 share_phone=share_phone,
             )
@@ -108,9 +116,13 @@ class RideCreateView(APIView):
             raise ContractError('Phase 1 zone centers are not configured.', code='SERVICE_UNAVAILABLE', status_code=503) from exc
         except RidePointOutsideCorridor as exc:
             raise ContractError(
-                'A selected point is outside the supported corridor or pickup and destination resolve to the same zone.',
-                code='VALIDATION_ERROR', fields={'pickup': ['Choose distinct supported zones within 750 metres of a configured zone center.'], 'destination': ['Choose distinct supported zones within 750 metres of a configured zone center.']},
+                'A selected point is outside the supported service area or the route is invalid.',
+                code='VALIDATION_ERROR', fields={'pickup': ['Choose a point inside the configured service area.'], 'destination': ['Choose a point inside the configured service area.']},
             ) from exc
+        except RideServiceAreaUnavailable as exc:
+            raise ContractError('The Phase 2 service area is not configured.', code='SERVICE_UNAVAILABLE', status_code=503) from exc
+        except RideRoutingUnavailable as exc:
+            raise ContractError('A road route could not be calculated. Try again shortly.', code='PROVIDER_UNAVAILABLE', status_code=503) from exc
         if outcome == 'NOT_FOUND':
             raise NotFound()
         if outcome == 'FORBIDDEN':
@@ -118,6 +130,60 @@ class RideCreateView(APIView):
         if outcome == 'CONFLICT':
             raise ContractError('An active ride already exists or the request changed concurrently.', code='CONFLICT', status_code=409)
         return success({'id': str(ride.pk), 'status': ride.status, 'seats': ride.seats}, status=status.HTTP_201_CREATED)
+
+
+class RideFareEstimateView(APIView):
+    permission_classes = [ContractAccessPermission]
+    allowed_roles = (UserAccount.Role.PASSENGER,)
+    allowed_modes = (FULL,)
+
+    def post(self, request):
+        if not isinstance(request.data, dict) or set(request.data) != {'pickup', 'destination'}:
+            raise ContractError(
+                'The request must contain pickup and destination coordinates.',
+                code='VALIDATION_ERROR',
+                fields={'pickup': ['Required.'], 'destination': ['Required.']},
+            )
+        points = {}
+        fields = {}
+        for name in ('pickup', 'destination'):
+            point = request.data.get(name)
+            if not isinstance(point, dict) or set(point) != {'latitude', 'longitude'}:
+                fields[name] = ['Must contain latitude and longitude only.']
+                continue
+            normalized = {}
+            for axis, lower, upper in (('latitude', -90, 90), ('longitude', -180, 180)):
+                value = point.get(axis)
+                try:
+                    valid = (
+                        not isinstance(value, bool)
+                        and isinstance(value, (int, float))
+                        and math.isfinite(float(value))
+                        and lower <= value <= upper
+                    )
+                except (OverflowError, TypeError, ValueError):
+                    valid = False
+                if not valid:
+                    fields[f'{name}.{axis}'] = ['Must be numeric and within the coordinate range.']
+                else:
+                    normalized[axis] = float(value)
+            if len(normalized) == 2:
+                points[name] = normalized
+        if fields:
+            raise ContractError('The request contains invalid coordinates.', code='VALIDATION_ERROR', fields=fields)
+        try:
+            route_data = estimate_fare_distance(
+                pickup=points['pickup'], destination=points['destination'],
+            )
+        except RideRoutingUnavailable as exc:
+            raise ContractError('A road route could not be calculated. Try again shortly.', code='PROVIDER_UNAVAILABLE', status_code=503) from exc
+        distance_m = route_data['distance_m']
+        subtotal_poisha, _, solo_fare_poisha = fare_poisha(distance_m, 1)
+        return success({
+            'distance_m': distance_m,
+            'solo_fare_poisha': solo_fare_poisha,
+            'subtotal_poisha': subtotal_poisha,
+        })
 
 
 class RideCollectionView(RideCreateView):
@@ -329,15 +395,29 @@ def _lock_assigned_ride(ride_id, driver_id, *, lock_participants=False):
     return pool, rides, ride, membership, locked_users
 
 
-def _project_pool_status(pool, rides):
+def _project_pool_status(
+    pool, rides, *, closed_by_type=None, closed_by_user_id=None, closed_reason=None,
+):
     live = [ride.status for ride in rides if ride.status not in {RideRequest.Status.COMPLETED, RideRequest.Status.CANCELLED}]
     if not live:
+        if PoolMembership.objects.filter(pool_id=pool.pk, closed_at__isnull=True).exists():
+            # Ride status alone cannot close a pool: membership is the source
+            # of truth for seat ownership and must be released exactly once.
+            pool.updated_at = timezone.now()
+            pool.save(update_fields=['updated_at'])
+            return
         has_completed = any(ride.status == RideRequest.Status.COMPLETED for ride in rides)
         pool.status = Pool.Status.COMPLETED if has_completed else Pool.Status.CANCELLED
         pool.closed_at = timezone.now()
         pool.seats_taken = 0
-        pool.closed_by_type = None if pool.status == Pool.Status.COMPLETED else Pool.CloserType.DRIVER
-        pool.closed_by_user_id = None if pool.status == Pool.Status.COMPLETED else pool.driver_id
+        if pool.status == Pool.Status.COMPLETED:
+            pool.closed_by_type = None
+            pool.closed_by_user_id = None
+            pool.closed_reason = None
+        else:
+            pool.closed_by_type = closed_by_type or Pool.CloserType.SYSTEM
+            pool.closed_by_user_id = closed_by_user_id
+            pool.closed_reason = closed_reason
     elif Pool.Status.INTERRUPTED in live:
         pool.status = Pool.Status.INTERRUPTED
     elif Pool.Status.STARTED in live:
@@ -351,7 +431,7 @@ def _project_pool_status(pool, rides):
     pool.updated_at = timezone.now()
     fields = ['status', 'updated_at']
     if pool.closed_at is not None:
-        fields += ['closed_at', 'seats_taken', 'closed_by_type', 'closed_by_user_id']
+        fields += ['closed_at', 'seats_taken', 'closed_by_type', 'closed_by_user_id', 'closed_reason']
     pool.save(update_fields=fields)
 
 
@@ -403,8 +483,8 @@ class RideLifecycleView(APIView):
                 fields = ['status', 'updated_at']
                 if target == RideRequest.Status.COMPLETED:
                     ride.ended_at = timezone.now()
-                    ride.completion_flagged_at = timezone.now()
-                    ride.completion_flag_code = 'LOCATION_UNVERIFIED'
+                    ride.completion_flag_code = completion_location_flag(ride)
+                    ride.completion_flagged_at = timezone.now() if ride.completion_flag_code else None
                     fields += ['ended_at', 'completion_flagged_at', 'completion_flag_code']
                 ride.updated_at = timezone.now()
                 ride.save(update_fields=fields)

@@ -6,7 +6,7 @@ from rest_framework.test import APIClient
 from accounts.models import DriverProfile, UserAccount
 from adminops.models import AdminAuditLog
 from rides.models import Pool, PoolMembership, RideRequest, RideStatusHistory
-from safety.models import DriverComplaint, EmergencyReport
+from safety.models import ComplaintNote, DriverComplaint, EmergencyReport
 from vehicles.models import Vehicle
 
 
@@ -196,3 +196,34 @@ class AdminActionApiB7Tests(TestCase):
         self.assertEqual(row['reason'], 'B7 audit projection')
         self.assertNotIn('metadata', row)
         self.assertNotIn('phone', row)
+
+    def test_admin_complaint_queue_and_vehicle_list_are_admin_only_and_safe(self):
+        ComplaintNote.objects.create(
+            complaint=self.complaint, admin=self.admin,
+            note='B7 internal queue note',
+        )
+
+        queue = self.client.get('/api/v1/admin/complaints/?limit=50')
+        vehicles = self.client.get('/api/v1/admin/vehicles/?limit=50')
+
+        self.assertEqual(queue.status_code, 200, queue.data)
+        complaint = next(row for row in queue.data['data'] if row['id'] == str(self.complaint.pk))
+        self.assertEqual(complaint['description'], self.complaint.description)
+        self.assertEqual(complaint['complainant_name'], self.passenger.full_name)
+        self.assertEqual(complaint['driver_name'], self.driver.full_name)
+        self.assertEqual(complaint['notes'][0]['note'], 'B7 internal queue note')
+        self.assertNotIn('phone', complaint)
+        self.assertNotIn('gender', complaint)
+        self.assertNotIn('internal_notes', complaint)
+
+        self.assertEqual(vehicles.status_code, 200, vehicles.data)
+        vehicle = next(row for row in vehicles.data['data'] if row['id'] == str(self.vehicle.pk))
+        self.assertEqual(vehicle['driver_name'], self.driver.full_name)
+        self.assertEqual(vehicle['status'], self.vehicle.status)
+        self.assertNotIn('phone', vehicle)
+        self.assertNotIn('gender', vehicle)
+        self.assertNotIn('latitude', vehicle)
+
+        self.client.force_authenticate(self.passenger)
+        self.assertEqual(self.client.get('/api/v1/admin/complaints/').status_code, 403)
+        self.assertEqual(self.client.get('/api/v1/admin/vehicles/').status_code, 403)

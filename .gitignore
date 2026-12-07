@@ -20,3 +20,7 @@ npm-debug.log*
 # Local tooling
 .vscode/*.log
 *.swp
+
+# Generated lint reports
+frontend/lint-report.txt
+frontend/oxlint-report.json

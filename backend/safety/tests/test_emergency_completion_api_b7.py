@@ -6,7 +6,7 @@ from rest_framework.test import APIClient
 from accounts.models import DriverProfile, UserAccount
 from notifications.models import Notification
 from rides.models import Pool, PoolMembership, RideRequest, RideStatusHistory
-from safety.models import EmergencyCompletionProposal, EmergencyCompletionProposalAction
+from safety.models import DriverComplaint, EmergencyCompletionProposal, EmergencyCompletionProposalAction
 from vehicles.models import Vehicle
 
 
@@ -113,6 +113,14 @@ class EmergencyCompletionApiB7Tests(TestCase):
         )
         self.assertEqual(proposal_response.status_code, 201, proposal_response.data)
         proposal_id = proposal_response.data['data']['id']
+        passenger_detail = self.passenger_client.get(f'/api/v1/rides/{self.ride.pk}/')
+        self.assertEqual(passenger_detail.status_code, 200, passenger_detail.data)
+        self.assertEqual(
+            passenger_detail.data['data']['pending_completion_proposal_id'], proposal_id,
+        )
+        self.assertEqual(
+            passenger_detail.data['data']['complaint_pool_ids'], [str(self.pool.pk)],
+        )
 
         denied = self.client_for(self.outsider).post(
             f'/api/v1/emergency-completion-proposals/{proposal_id}/confirm/', {}, format='json',
@@ -135,6 +143,24 @@ class EmergencyCompletionApiB7Tests(TestCase):
             [EmergencyCompletionProposalAction.ActionType.PROPOSED,
              EmergencyCompletionProposalAction.ActionType.PASSENGER_CONFIRMED],
         )
+
+    def test_passenger_complaint_submission_uses_own_ride_and_historical_pool(self):
+        response = self.passenger_client.post(
+            '/api/v1/complaints/',
+            {
+                'ride_id': str(self.ride.pk),
+                'pool_id': str(self.pool.pk),
+                'category': DriverComplaint.Category.UNSAFE_DRIVING,
+                'description': 'Unsafe driving reported through the Passenger workflow.',
+            }, format='json',
+        )
+
+        self.assertEqual(response.status_code, 201, response.data)
+        complaint = DriverComplaint.objects.get(pk=response.data['data']['id'])
+        self.assertEqual(complaint.ride_request_id, self.ride.pk)
+        self.assertEqual(complaint.pool_id, self.pool.pk)
+        self.assertEqual(complaint.driver_id, self.driver.pk)
+        self.assertEqual(complaint.complainant_id, self.passenger.pk)
 
     def test_non_driver_cannot_report_emergency_and_report_requires_started_workflow(self):
         response = self.passenger_client.post(

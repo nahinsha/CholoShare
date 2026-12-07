@@ -244,7 +244,11 @@ def suspend_user(user_id, *, admin, reason):
             if not active_memberships:
                 pool.seats_taken = 0
                 pool.save(update_fields=['seats_taken'])
-                _project_pool_status(pool, pool_rides)
+                _project_pool_status(
+                    pool, pool_rides,
+                    closed_by_type=Pool.CloserType.ADMIN,
+                    closed_by_user_id=admin.pk,
+                )
                 continue
             if pool.status == Pool.Status.OPEN:
                 from rides.matching import fare_poisha
@@ -258,7 +262,11 @@ def suspend_user(user_id, *, admin, reason):
                     membership.save(update_fields=['subtotal_poisha', 'discount_poisha', 'final_poisha'])
             pool.updated_at = now
             pool.save(update_fields=['seats_taken', 'updated_at'])
-            _project_pool_status(pool, pool_rides)
+            _project_pool_status(
+                pool, pool_rides,
+                closed_by_type=Pool.CloserType.ADMIN,
+                closed_by_user_id=admin.pk,
+            )
 
         AdminAuditLog.objects.create(
             admin=admin,
@@ -447,7 +455,11 @@ def admin_cancel_ride(ride_id, *, admin, reason):
             if not active:
                 pool.seats_taken = 0
                 pool.save(update_fields=['seats_taken'])
-                _project_pool_status(pool, all_pool_rides)
+                _project_pool_status(
+                    pool, all_pool_rides,
+                    closed_by_type=Pool.CloserType.ADMIN,
+                    closed_by_user_id=admin.pk,
+                )
             else:
                 pool.seats_taken = sum(row.seats for row in active)
                 if pool.status in {Pool.Status.OPEN, Pool.Status.ACCEPTED} and pool.seats_taken < pool.capacity_snapshot:
@@ -464,7 +476,11 @@ def admin_cancel_ride(ride_id, *, admin, reason):
                             row.save(update_fields=['subtotal_poisha', 'discount_poisha', 'final_poisha'])
                 pool.updated_at = now
                 pool.save(update_fields=['seats_taken', 'updated_at'])
-                _project_pool_status(pool, all_pool_rides)
+                _project_pool_status(
+                    pool, all_pool_rides,
+                    closed_by_type=Pool.CloserType.ADMIN,
+                    closed_by_user_id=admin.pk,
+                )
         AdminAuditLog.objects.create(
             admin=admin, action=AdminAuditLog.Action.RIDE_CANCEL,
             target_type=AdminAuditLog.TargetType.RIDE_REQUEST,

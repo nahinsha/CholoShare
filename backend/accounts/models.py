@@ -105,9 +105,19 @@ class DriverProfile(models.Model):
     user = models.OneToOneField(settings.AUTH_USER_MODEL, primary_key=True, on_delete=models.PROTECT)
     is_online = models.BooleanField(default=False)
     online_changed_at = models.DateTimeField(null=True, blank=True)
+    online_snapshot_lat = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    online_snapshot_lng = models.DecimalField(max_digits=9, decimal_places=6, null=True, blank=True)
+    online_snapshot_at = models.DateTimeField(null=True, blank=True)
 
     class Meta:
         db_table = 'driver_profile'
+        constraints = [
+            models.CheckConstraint(
+                condition=(Q(online_snapshot_lat__isnull=True, online_snapshot_lng__isnull=True, online_snapshot_at__isnull=True)
+                           | Q(online_snapshot_lat__isnull=False, online_snapshot_lng__isnull=False, online_snapshot_at__isnull=False)),
+                name='ck_driver_snapshot_pair',
+            ),
+        ]
 
 
 class GenderChangeHistory(models.Model):

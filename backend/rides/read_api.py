@@ -16,7 +16,7 @@ from api.permissions import (
     qualifying_ride_queryset,
 )
 from api.responses import success
-from safety.models import EmergencyCompletionProposal
+from safety.models import EmergencyCompletionProposal, EmergencyReport, EmergencyReportRide
 from vehicles.models import Vehicle
 
 from .models import NON_TERMINAL_POOL_STATUSES, Pool, PoolMembership, RideRequest
@@ -200,26 +200,50 @@ def _active_copassengers(membership, *, exclude_passenger_id):
     ]
 
 
-def _pending_proposal_status(ride):
-    exists = EmergencyCompletionProposal.objects.filter(
+def _pending_proposal_id(ride):
+    return EmergencyCompletionProposal.objects.filter(
         ride_request_id=ride.pk,
         status=EmergencyCompletionProposal.Status.PENDING,
-    ).exists()
-    return EmergencyCompletionProposal.Status.PENDING if exists else None
+    ).values_list('pk', flat=True).first()
 
 
 def _ride_detail_for_passenger(ride, membership):
+    pending_proposal_id = _pending_proposal_id(ride)
+    emergency_report_ids = EmergencyReportRide.objects.filter(
+        ride_request_id=ride.pk,
+    ).values_list('emergency_report_id', flat=True)
+    emergency_reports = EmergencyReport.objects.filter(
+        pk__in=emergency_report_ids,
+    ).order_by('created_at', 'pk')
     data = {
         'id': str(ride.pk),
         'status': ride.status,
         'seats': ride.seats,
         'requested_at': _timestamp(ride.requested_at),
         'payment_method': ride.payment_method,
+        'locations_cleared_at': _timestamp(ride.locations_cleared_at),
         'fare': _passenger_fare(membership, ride),
-        'completion_proposal_status': _pending_proposal_status(ride),
+        'completion_proposal_status': (
+            EmergencyCompletionProposal.Status.PENDING if pending_proposal_id else None
+        ),
+        'pending_completion_proposal_id': (
+            str(pending_proposal_id) if pending_proposal_id is not None else None
+        ),
+        'complaint_pool_ids': [
+            str(pool_id) for pool_id in PoolMembership.objects.filter(
+                ride_request_id=ride.pk,
+            ).order_by('joined_at', 'pk').values_list('pool_id', flat=True)
+        ],
         'co_passengers': _active_copassengers(
             membership, exclude_passenger_id=ride.passenger_id,
         ),
+        # The Passenger may see report categories linked to their own ride;
+        # report descriptions remain Driver-only.
+        'emergency_reports': [{
+            'category': report.category,
+            'status': 'RESOLVED' if report.resolved_at is not None else 'OPEN',
+            'created_at': _timestamp(report.created_at),
+        } for report in emergency_reports],
     }
     data.update(_location_fields(ride))
 
@@ -239,10 +263,25 @@ def _ride_detail_for_passenger(ride, membership):
                     and ride.status not in TERMINAL_RIDE_STATUSES
                 ),
             )
+            if membership.closed_at is None and ride.status in PHONE_VISIBLE_RIDE_STATUSES | {
+                RideRequest.Status.INTERRUPTED,
+            }:
+                from .location_services import live_trip_position
+                location, eta = live_trip_position(ride)
+                if location is not None:
+                    data['driver']['location'] = {
+                        'latitude': location['latitude'],
+                        'longitude': location['longitude'],
+                        'accuracy_m': location['accuracy_m'],
+                        'updated_at': _timestamp(location['updated_at']),
+                    }
+                if eta is not None:
+                    data['eta'] = eta
     return data
 
 
 def _ride_detail_for_driver(ride, membership):
+    pending_proposal_id = _pending_proposal_id(ride)
     data = {
         'id': str(ride.pk),
         'status': ride.status,
@@ -250,7 +289,13 @@ def _ride_detail_for_driver(ride, membership):
         'requested_at': _timestamp(ride.requested_at),
         'passenger_name': ride.passenger.full_name,
         'fare': _driver_fare(membership),
-        'completion_proposal_status': _pending_proposal_status(ride),
+        'completion_proposal_status': (
+            EmergencyCompletionProposal.Status.PENDING
+            if pending_proposal_id else None
+        ),
+        'pending_completion_proposal_id': (
+            str(pending_proposal_id) if pending_proposal_id is not None else None
+        ),
     }
     data.update(_location_fields(ride))
     if (
@@ -344,14 +389,26 @@ class RideDetailView(APIView):
         return success(_ride_detail_for_driver(ride, membership))
 
 
-def _pool_queryset_for_driver(user):
+def _pool_queryset_for_driver(user, *, mode=FULL):
+    if mode == TRIP_RESOLUTION:
+        return Pool.objects.filter(
+            driver_id=user.pk,
+            status__in=[Pool.Status.STARTED, Pool.Status.INTERRUPTED],
+            pk__in=PoolMembership.objects.filter(
+                ride_request_id__in=qualifying_ride_queryset(user).values('pk'),
+                closed_at__isnull=True,
+            ).values('pool_id'),
+        )
     profile = DriverProfile.objects.filter(user_id=user.pk, is_online=True).first()
-    if profile is None:
-        return Pool.objects.none()
-    return Pool.objects.filter(
+    pools = Pool.objects.filter(
         driver_id=user.pk,
         status__in=NON_TERMINAL_POOL_STATUSES,
     )
+    if profile is None:
+        # Going offline stops new assignment but does not remove access to a
+        # trip already in progress or its pool-scoped GPS update flow.
+        return pools.filter(status__in=[Pool.Status.STARTED, Pool.Status.INTERRUPTED])
+    return pools
 
 
 def _pool_list_item(pool):
@@ -437,13 +494,16 @@ def _pool_member_item(user, pool, membership):
 
     item = {
         'ride_id': str(ride.pk),
+        'ride_status': ride.status,
         'passenger_name': ride.passenger.full_name,
         'seats': membership.seats,
         'fare': _driver_fare(membership),
     }
-    if ride.status not in TERMINAL_RIDE_STATUSES:
+    if membership.closed_at is None and ride.status not in TERMINAL_RIDE_STATUSES:
         item.update(_location_fields(ride))
     if (
+        membership.closed_at is None
+        and
         ride.share_phone
         and ride.status in PHONE_VISIBLE_RIDE_STATUSES
         and ride.status not in TERMINAL_RIDE_STATUSES
@@ -459,8 +519,30 @@ class AssignedPoolListView(APIView):
 
     def get(self, request):
         _validate_collection_query(request)
+        mode = access_mode(request.user)
         pools, next_cursor = cursor_page(
-            _pool_queryset_for_driver(request.user),
+            _pool_queryset_for_driver(request.user, mode=mode),
+            request,
+            timestamp_field='created_at',
+        )
+        return success(
+            [_pool_list_item(pool) for pool in pools],
+            meta={'next_cursor': next_cursor},
+        )
+
+
+class DriverPoolHistoryView(APIView):
+    permission_classes = [ContractAccessPermission]
+    allowed_roles = (UserAccount.Role.DRIVER,)
+    allowed_modes = (FULL,)
+
+    def get(self, request):
+        _validate_collection_query(request)
+        pools, next_cursor = cursor_page(
+            Pool.objects.filter(
+                driver_id=request.user.pk,
+                status__in=[Pool.Status.UNASSIGNED, Pool.Status.CANCELLED, Pool.Status.COMPLETED],
+            ),
             request,
             timestamp_field='created_at',
         )
@@ -495,10 +577,8 @@ class PoolMemberListView(APIView):
         if pool is None or not _pool_authorized(request.user, pool, mode=mode):
             raise NotFound()
 
-        memberships = PoolMembership.objects.filter(
-            pool_id=pool.pk,
-            closed_at__isnull=True,
-        ).select_related('ride_request__passenger').order_by('joined_at', 'pk')
+        memberships = PoolMembership.objects.filter(pool_id=pool.pk, closed_at__isnull=True)
+        memberships = memberships.select_related('ride_request__passenger').order_by('joined_at', 'pk')
         if mode == TRIP_RESOLUTION:
             if pool.status not in {Pool.Status.STARTED, Pool.Status.INTERRUPTED}:
                 raise NotFound()

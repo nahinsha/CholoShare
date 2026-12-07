@@ -1,60 +1,155 @@
-# CholoShare development setup
+# CholoShare
 
-This repository contains the Stage 1 database implementation for Windows and VS Code.
-The controlling Master Requirements closure, Stage 1 closure, corrected UI/UX Section 22,
-and seven supplied ERDs define the implemented schema. Stage 1 adds database models,
-migrations and integrity controls; it does not add API endpoints or frontend product flows.
+CholoShare is a smart ride-pooling platform designed to connect passengers travelling along compatible routes with available drivers. It includes a Django REST API, React frontend, location and routing services, ride-pooling workflows, and administrative operations.
 
-## Stack and layout
+> **Project status:** The application is under active development. Successful real ride creation requires an administrator-configured, approved service-area boundary. Local development functionality should not be considered production readiness.
 
-- `venv/`: repository-level Python virtual environment.
-- `backend/`: Django project configured for PostgreSQL, Django REST Framework, and JWT authentication support.
-- `frontend/`: React + Vite JavaScript project with regular CSS files and a development proxy for `/api`.
-- `docker-compose.yml`: local PostgreSQL 16 service.
-- `docker/postgres/`: runtime role bootstrap and explicit least-privilege grant script.
-- `backend/accounts.UserAccount`: phone-login custom user model configured before the first migration.
-- `backend/verify_stage1.py`: read-only PostgreSQL catalog checks and rollback-only integrity smoke checks.
-- `02_ERD_Diagrams/reconciled/`: Stage 1 reconciliation copies. The seven supplied PNGs remain unchanged.
-- `.env.example`: local configuration template. Copy it to `.env`; never commit `.env` or real credentials.
+## Technology Stack
 
-The separate migration and runtime database roles follow the Stage 1 database architecture.
-Routine Django connections use the runtime role. Set `DB_USE_MIGRATION_ROLE=true` only while
-running schema migration commands. After migrations, apply the explicit table grants in
-`docker/postgres/02-apply-runtime-grants.sql`; it is intentionally not an init script because
-the project tables must exist first.
+**Backend**
+- Python
+- Django 5.2
+- Django REST Framework
+- SimpleJWT with refresh-token rotation and blacklist support
+- PostgreSQL 16
+- Shapely for geographic operations
 
-## One-time setup
+**Frontend**
+- React 19
+- Vite 8
+- JavaScript
+- Leaflet
+- Regular CSS
 
-Open the repository folder in VS Code. In PowerShell, from the repository root:
+**Location Services**
+- OpenStreetMap
+- Nominatim for geocoding
+- OSRM for route previews
+
+## Main Features
+
+- Phone-based registration, OTP verification and login
+- JWT authentication and refresh-token handling
+- User profiles and account lifecycle management
+- Driver vehicle registration and availability
+- Location search, reverse geocoding and route previews
+- Ride requests and fare estimates
+- Ride-pool assignment and driver acceptance workflows
+- Ride lifecycle and payment-related operations
+- Passenger notifications
+- Emergency reporting and complaint management
+- Administrative user, driver, vehicle, ride and pool operations
+- Service-area management, audit logs and security-event monitoring
+
+Feature availability depends on configuration and implementation status. Registered API routes do not by themselves establish production readiness.
+
+## Repository Structure
+
+```text
+CholoShare/
+├── 01_Documentation/
+├── 02_ERD_Diagrams/
+├── 03_Brand_Assets/
+├── backend/
+│   ├── accounts/
+│   ├── adminops/
+│   ├── api/
+│   ├── locations/
+│   ├── notifications/
+│   ├── rides/
+│   ├── safety/
+│   ├── vehicles/
+│   └── config/
+├── docker/
+│   └── postgres/
+├── frontend/
+│   ├── public/
+│   └── src/
+├── .env.example
+├── .gitignore
+├── docker-compose.yml
+├── requirements.txt
+└── README.md
+```
+
+## Requirements
+
+- Python 3.11 or a compatible version
+- Node.js and npm
+- Docker Desktop with Docker Compose
+- Git
+
+## Local Development Setup
+
+The following instructions use Windows PowerShell.
+
+### 1. Clone the repository
+
+```powershell
+git clone <repository-url>
+cd CholoShare
+```
+
+### 2. Configure environment variables
 
 ```powershell
 Copy-Item .env.example .env
 ```
 
-Edit `.env` and replace all three secret placeholders with unique local values. Generate a
-Django secret with:
+Edit `.env` and replace all placeholder credentials with unique local values.
+
+Generate a Django secret key:
 
 ```powershell
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-Start Docker Desktop, then create the database:
+Never commit `.env` or real credentials.
+
+### 3. Start PostgreSQL
+
+Start Docker Desktop, then run:
 
 ```powershell
 docker compose up -d db
 ```
 
-Activate the virtual environment and create the Stage 1 schema using the migration role:
+The project uses PostgreSQL 16. The database port is bound to localhost. The example configuration uses port `5433`.
+
+### 4. Set up the Python environment
 
 ```powershell
+python -m venv venv
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 .\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+### 5. Apply database migrations
+
+The project separates the migration database role from the runtime application role.
+
+Enable the migration role for the current PowerShell session:
+
+```powershell
 $env:DB_USE_MIGRATION_ROLE = "true"
+```
+
+Run migrations:
+
+```powershell
 python backend\manage.py migrate --noinput
+```
+
+Remove the temporary environment override:
+
+```powershell
 Remove-Item Env:DB_USE_MIGRATION_ROLE
 ```
 
-Apply the runtime grants after the schema exists:
+### 6. Apply runtime database grants
+
+After migrations have created the project tables:
 
 ```powershell
 $settings = Get-Content -Raw .env | ConvertFrom-StringData
@@ -62,66 +157,157 @@ Get-Content -Raw docker\postgres\02-apply-runtime-grants.sql |
   docker compose exec -T db psql -v ON_ERROR_STOP=1 -U $settings.DB_MIGRATION_USER -d $settings.DB_NAME
 ```
 
-This grants the runtime role `SELECT`, `INSERT`, and `UPDATE` on standard tables;
-`DELETE` only on the six approved retention tables; and `SELECT`/`INSERT` only on
-`admin_audit_log` and `ride_status_history`. Sequences receive `USAGE` and `SELECT`.
-Re-run the grant script after adding schema tables.
+The grant script applies the project's intended least-privilege permissions to the runtime database role.
 
-The process-scoped policy command only applies to that PowerShell process. If you prefer not
-to activate, use the venv interpreter directly instead:
+Re-run the grant script after adding new database tables.
 
-```powershell
-.\venv\Scripts\python.exe backend\manage.py migrate
-```
+**Important:** The PostgreSQL initialization script runs only when a new data volume is initialized. Existing volumes are not automatically reinitialized.
 
-For that direct command, set `$env:DB_USE_MIGRATION_ROLE = "true"` first and remove it afterward.
-VS Code is configured to use `venv\Scripts\python.exe` as this workspace’s interpreter.
+## Run the Application
 
-## Run locally
+### Backend
 
-In one PowerShell terminal, from the repository root:
+From the repository root:
 
 ```powershell
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
-.\venv\Scripts\Activate.ps1
 python backend\manage.py runserver 127.0.0.1:8000
 ```
 
-In another terminal:
+Backend: `http://127.0.0.1:8000/`
+
+Django Admin: `http://127.0.0.1:8000/admin/`
+
+### Frontend
+
+Open another PowerShell terminal:
 
 ```powershell
 Set-Location frontend
+npm install
 npm run dev
 ```
 
-Vite serves the frontend at `http://localhost:5173`. Requests under `/api` are proxied to
-Django at `http://127.0.0.1:8000`. No API routes are defined yet.
+Frontend: `http://localhost:5173/`
 
-To stop the database container:
+Vite proxies requests under `/api` to Django at `http://127.0.0.1:8000`.
+
+The backend API prefix is `/api/v1/`.
+
+## Environment Configuration
+
+The `.env.example` file contains the basic local configuration template.
+
+| Variable | Purpose |
+|---|---|
+| `DJANGO_SECRET_KEY` | Django secret key |
+| `DJANGO_DEBUG` | Debug mode |
+| `DJANGO_ALLOWED_HOSTS` | Allowed host names |
+| `DJANGO_CSRF_TRUSTED_ORIGINS` | Trusted CSRF origins |
+| `DJANGO_TIME_ZONE` | Application timezone |
+| `DB_NAME` | PostgreSQL database name |
+| `DB_HOST` | PostgreSQL host |
+| `DB_PORT` | PostgreSQL port |
+| `DB_MIGRATION_USER` | Migration role |
+| `DB_MIGRATION_PASSWORD` | Migration role password |
+| `DB_APP_USER` | Runtime application role |
+| `DB_APP_PASSWORD` | Runtime role password |
+
+Additional optional settings control OTP delivery, location providers, routing providers and matching behavior. Refer to `backend/config/settings.py` for supported setting names and defaults.
+
+For production, use `DJANGO_DEBUG=False`, secure credentials, appropriate allowed hosts and trusted origins, and approved provider configurations.
+
+## Location and Service-Area Configuration
+
+Location search and route previews use backend-configured providers. Nominatim and OSRM endpoints, user-agent information and production approval settings must be configured according to provider policies.
+
+Ride creation validates the configured service area. An administrator must configure an approved geographic boundary before real ride requests can be successfully created.
+
+Do not use guessed or unapproved geographic boundaries in production.
+
+## API Overview
+
+The API uses the `/api/v1/` prefix.
+
+| Area | Responsibilities |
+|---|---|
+| Authentication | Registration, OTP, login, refresh and logout |
+| Profile and account | Profile updates, phone changes and account lifecycle |
+| Vehicles | Driver vehicle registration |
+| Driver availability | Online and offline status |
+| Locations | Search, reverse geocoding, route preview and service area |
+| Rides | Ride requests, fare estimates and ride lifecycle |
+| Pools | Assignment, acceptance, rejection, history and location updates |
+| Notifications | Notification listing and read status |
+| Safety | Emergency reports and complaints |
+| Administration | User, driver, vehicle, ride, pool and service-area management |
+
+For detailed request and response specifications, consult `01_Documentation/`.
+
+## Development Checks
+
+Django system check:
+
+```powershell
+python backend\manage.py check
+```
+
+Check for missing migrations:
+
+```powershell
+python backend\manage.py makemigrations --check --dry-run
+```
+
+Check migration status:
+
+```powershell
+python backend\manage.py migrate --check
+```
+
+Frontend production build:
+
+```powershell
+Set-Location frontend
+npm run build
+```
+
+Frontend lint:
+
+```powershell
+npm run lint
+```
+
+Django tests:
+
+```powershell
+Set-Location ..
+python backend\manage.py test
+```
+
+Some database-dependent tests may require a PostgreSQL test database and appropriate database permissions.
+
+## Project Documentation
+
+The `01_Documentation/` directory contains product requirements, database architecture, API contracts, owner decision records and UI/UX specifications.
+
+The Stage 2 API Contract Rev2 and Owner Decision Register Rev2 are marked as review drafts awaiting owner approval. They should not be interpreted as final approved specifications.
+
+The `02_ERD_Diagrams/` directory contains reconciled database relationship diagrams.
+
+## Security Notes
+
+- Never commit `.env`, database passwords, API credentials or production secrets.
+- Keep Django CSRF protection enabled.
+- Use HTTPS and secure cookie settings in production.
+- Use separate migration and runtime database roles.
+- Configure production hosts, origins and location providers explicitly.
+- Review permissions and access controls before deployment.
+
+## Stopping Local Services
+
+Stop PostgreSQL without deleting its persistent data volume:
 
 ```powershell
 docker compose stop db
 ```
 
-## Basic checks
-
-```powershell
-.\venv\Scripts\python.exe backend\manage.py check
-.\venv\Scripts\python.exe backend\manage.py makemigrations --check --dry-run
-.\venv\Scripts\python.exe backend\manage.py migrate --check
-.\venv\Scripts\python.exe backend\verify_stage1.py
-```
-
-The verification script checks the 18 project tables, all 31 foreign keys and their
-`ON DELETE RESTRICT` behavior, the nine composite foreign keys, required trigger/check
-objects, and effective privileges as the runtime role. It uses a rolled-back transaction
-for its write-path smoke checks.
-
-`docker/postgres/01-create-runtime-role.sql` runs only when PostgreSQL initializes a new
-data volume. Existing volumes use the migration and grant commands above; they are not
-reinitialized. SimpleJWT refresh-token rotation and blacklist storage are configured, but
-no token endpoints or other APIs are part of Stage 1.
-
-The PostgreSQL service requires Docker Desktop with Docker Compose. `docker-compose.yml` uses
-PostgreSQL 16 and binds only to the local machine. The SQL initialization script runs when the
-database volume is first created.
+Stop the frontend and backend by terminating their development server processes in their respective terminals.

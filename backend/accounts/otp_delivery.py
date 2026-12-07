@@ -12,3 +12,4 @@ class DevelopmentConsoleOtpSink:
         sys.stderr.write(
             f'[CHOLOSHARE DEVELOPMENT OTP] purpose={purpose} phone={phone} code={code}\n'
         )
+        sys.stderr.flush()

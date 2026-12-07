@@ -16,6 +16,7 @@ class AdminAuditLog(models.Model):
         EMERGENCY_RESOLVE = 'EMERGENCY_RESOLVE'
         COMPLAINT_DECISION = 'COMPLAINT_DECISION'
         SENSITIVE_ACCESS = 'SENSITIVE_ACCESS'
+        SERVICE_AREA_UPDATE = 'SERVICE_AREA_UPDATE'
 
     class TargetType(models.TextChoices):
         RIDE_REQUEST = 'RIDE_REQUEST'
@@ -24,6 +25,7 @@ class AdminAuditLog(models.Model):
         USER = 'USER'
         EMERGENCY_REPORT = 'EMERGENCY_REPORT'
         DRIVER_COMPLAINT = 'DRIVER_COMPLAINT'
+        SERVICE_AREA = 'SERVICE_AREA'
 
     admin = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='admin_audit_entries')
     action = models.CharField(max_length=20, choices=Action.choices)
@@ -43,15 +45,16 @@ class AdminAuditLog(models.Model):
             models.Index(fields=['action', 'created_at'], name='ix_audit_action_created'),
         ]
         constraints = [
-            models.CheckConstraint(condition=Q(action__in=['RIDE_CANCEL', 'POOL_FORCE_UNASSIGN', 'VEHICLE_SUSPEND', 'VEHICLE_REACTIVATE', 'USER_SUSPEND', 'USER_REACTIVATE', 'EMERGENCY_RESOLVE', 'COMPLAINT_DECISION', 'SENSITIVE_ACCESS']), name='ck_audit_action'),
-            models.CheckConstraint(condition=Q(target_type__in=['RIDE_REQUEST', 'POOL', 'VEHICLE', 'USER', 'EMERGENCY_REPORT', 'DRIVER_COMPLAINT']), name='ck_audit_target_type'),
+            models.CheckConstraint(condition=Q(action__in=['RIDE_CANCEL', 'POOL_FORCE_UNASSIGN', 'VEHICLE_SUSPEND', 'VEHICLE_REACTIVATE', 'USER_SUSPEND', 'USER_REACTIVATE', 'EMERGENCY_RESOLVE', 'COMPLAINT_DECISION', 'SENSITIVE_ACCESS', 'SERVICE_AREA_UPDATE']), name='ck_audit_action'),
+            models.CheckConstraint(condition=Q(target_type__in=['RIDE_REQUEST', 'POOL', 'VEHICLE', 'USER', 'EMERGENCY_REPORT', 'DRIVER_COMPLAINT', 'SERVICE_AREA']), name='ck_audit_target_type'),
             models.CheckConstraint(condition=~Q(reason__regex=r'^\s*$'), name='ck_audit_reason_nonblank'),
             models.CheckConstraint(condition=Q(action='RIDE_CANCEL', target_type='RIDE_REQUEST')
                 | Q(action='POOL_FORCE_UNASSIGN', target_type='POOL')
                 | Q(action__in=['VEHICLE_SUSPEND', 'VEHICLE_REACTIVATE'], target_type='VEHICLE')
                 | Q(action__in=['USER_SUSPEND', 'USER_REACTIVATE', 'SENSITIVE_ACCESS'], target_type='USER')
                 | Q(action='EMERGENCY_RESOLVE', target_type='EMERGENCY_REPORT')
-                | Q(action='COMPLAINT_DECISION', target_type='DRIVER_COMPLAINT'), name='ck_audit_action_target'),
+                | Q(action='COMPLAINT_DECISION', target_type='DRIVER_COMPLAINT')
+                | Q(action='SERVICE_AREA_UPDATE', target_type='SERVICE_AREA'), name='ck_audit_action_target'),
             models.CheckConstraint(condition=Q(metadata__contains={}), name='ck_audit_metadata_object'),
             models.CheckConstraint(condition=~Q(metadata__has_key='incident_ref'), name='ck_audit_no_incident_ref'),
             models.CheckConstraint(

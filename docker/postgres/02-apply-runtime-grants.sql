@@ -13,7 +13,8 @@ GRANT DELETE ON TABLE
   otp_challenge,
   login_ip_state,
   rate_limit_counter,
-  gender_change_history
+  gender_change_history,
+  ride_location_sample
 TO :"app_user";
 
 REVOKE UPDATE, DELETE, TRUNCATE ON TABLE admin_audit_log, ride_status_history FROM :"app_user";

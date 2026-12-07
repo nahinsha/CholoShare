@@ -8,15 +8,18 @@ from accounts.api import (
 )
 from vehicles.api import OwnVehicleView, VehicleCreateView
 from notifications.api import NotificationListView, NotificationReadView
-from adminops.api import AdminAuditLogView, AdminEmergencyQueueView, AdminEmergencyResolveView, AdminPoolDetailView, AdminPoolForceUnassignView, AdminRideCancelView, AdminRideDetailView, AdminUsersView, ComplaintDecisionView, ComplaintNoteCreateView, ComplaintReviewView, SensitiveAccessView, UserReactivateView, UserSuspendView, VehicleReactivateView, VehicleSuspendView
-from rides.api import DriverIncomeSummaryView, PoolAcceptView, PoolRejectView, PoolUnassignView, RideArriveView, RideCancelView, RideCollectionView, RideCompleteView, RideFareView, RideMarkPaidView, RidePaymentMethodView, RideStartView
+from adminops.api import AdminAuditLogView, AdminComplaintQueueView, AdminDeferredPurgeListView, AdminDriverListView, AdminEmergencyQueueView, AdminEmergencyResolveView, AdminPoolDetailView, AdminPoolForceUnassignView, AdminPoolListView, AdminRideCancelView, AdminRideDetailView, AdminRideListView, AdminSecurityEventListView, AdminServiceAreaView, AdminUsersView, AdminVehicleListView, ComplaintDecisionView, ComplaintNoteCreateView, ComplaintReviewView, SensitiveAccessView, UserReactivateView, UserSuspendView, VehicleReactivateView, VehicleSuspendView
+from rides.api import DriverIncomeSummaryView, PoolAcceptView, PoolRejectView, PoolUnassignView, RideArriveView, RideCancelView, RideCollectionView, RideCompleteView, RideFareEstimateView, RideFareView, RideMarkPaidView, RidePaymentMethodView, RideStartView
 from rides.read_api import (
     AssignedPoolListView,
+    DriverPoolHistoryView,
     PoolDetailView,
     PoolMemberListView,
     RideDetailView,
 )
+from rides.location_api import PoolLocationUpdateView
 from safety.api import (
+    DriverEmergencyReportListView,
     EmergencyCreateView,
     EmergencyCompletionProposalConfirmView,
     EmergencyCompletionProposalCreateView,
@@ -27,7 +30,7 @@ from safety.api import (
     EmergencyRideResumeView,
     PassengerComplaintListView,
 )
-from locations.api import LocationSearchView, ReverseGeocodeView, RoutePreviewView
+from locations.api import LocationSearchView, ReverseGeocodeView, RoutePreviewView, ServiceAreaView, ZoneMetadataView
 
 urlpatterns = [
     path('auth/register/', RegistrationView.as_view(), name='auth-register'),
@@ -52,18 +55,29 @@ urlpatterns = [
     path('locations/search/', LocationSearchView.as_view(), name='location-search'),
     path('locations/reverse-geocode/', ReverseGeocodeView.as_view(), name='location-reverse-geocode'),
     path('locations/route-preview/', RoutePreviewView.as_view(), name='location-route-preview'),
+    path('locations/zones/', ZoneMetadataView.as_view(), name='location-zone-metadata'),
+    path('locations/service-area/', ServiceAreaView.as_view(), name='location-service-area'),
     path('notifications/', NotificationListView.as_view(), name='notification-list'),
     path('notifications/<int:notification_id>/read/', NotificationReadView.as_view(), name='notification-read'),
     path('rides/', RideCollectionView.as_view(), name='ride-list'),
+    path('rides/fare-estimate/', RideFareEstimateView.as_view(), name='ride-fare-estimate'),
     path('rides/<int:ride_id>/', RideDetailView.as_view(), name='ride-detail'),
     path('rides/<int:ride_id>/cancel/', RideCancelView.as_view(), name='ride-cancel'),
     path('pools/assigned/', AssignedPoolListView.as_view(), name='pool-assigned-list'),
+    path('pools/history/', DriverPoolHistoryView.as_view(), name='pool-history-list'),
     path('pools/<int:pool_id>/', PoolDetailView.as_view(), name='pool-detail'),
     path('pools/<int:pool_id>/members/', PoolMemberListView.as_view(), name='pool-member-list'),
+    path('pools/<int:pool_id>/location/', PoolLocationUpdateView.as_view(), name='pool-location-update'),
     path('pools/<int:pool_id>/accept/', PoolAcceptView.as_view(), name='pool-accept'),
     path('pools/<int:pool_id>/reject/', PoolRejectView.as_view(), name='pool-reject'),
     path('pools/<int:pool_id>/unassign/', PoolUnassignView.as_view(), name='pool-unassign'),
     path('admin/users/', AdminUsersView.as_view(), name='admin-users'),
+    path('admin/drivers/', AdminDriverListView.as_view(), name='admin-drivers'),
+    path('admin/vehicles/', AdminVehicleListView.as_view(), name='admin-vehicles'),
+    path('admin/deferred-purges/', AdminDeferredPurgeListView.as_view(), name='admin-deferred-purges'),
+    path('admin/rides/', AdminRideListView.as_view(), name='admin-ride-list'),
+    path('admin/complaints/', AdminComplaintQueueView.as_view(), name='admin-complaints'),
+    path('admin/pools/', AdminPoolListView.as_view(), name='admin-pool-list'),
     path('admin/rides/<int:ride_id>/', AdminRideDetailView.as_view(), name='admin-ride-detail'),
     path('admin/pools/<int:pool_id>/', AdminPoolDetailView.as_view(), name='admin-pool-detail'),
     path('admin/users/<int:user_id>/suspend/', UserSuspendView.as_view(), name='admin-user-suspend'),
@@ -71,6 +85,7 @@ urlpatterns = [
     path('admin/emergencies/<int:report_id>/resolve/', AdminEmergencyResolveView.as_view(), name='admin-emergency-resolve'),
     path('admin/rides/<int:ride_id>/cancel/', AdminRideCancelView.as_view(), name='admin-ride-cancel'),
     path('admin/audit-logs/', AdminAuditLogView.as_view(), name='admin-audit-logs'),
+    path('admin/security-events/', AdminSecurityEventListView.as_view(), name='admin-security-events'),
     path('admin/complaints/<int:complaint_id>/review/', ComplaintReviewView.as_view(), name='admin-complaint-review'),
     path('admin/complaints/<int:complaint_id>/decision/', ComplaintDecisionView.as_view(), name='admin-complaint-decision'),
     path('admin/users/<int:user_id>/reactivate/', UserReactivateView.as_view(), name='admin-user-reactivate'),
@@ -79,6 +94,7 @@ urlpatterns = [
     path('admin/pools/<int:pool_id>/force-unassign/', AdminPoolForceUnassignView.as_view(), name='admin-pool-force-unassign'),
     path('admin/complaints/<int:complaint_id>/notes/', ComplaintNoteCreateView.as_view(), name='admin-complaint-note'),
     path('admin/sensitive-access/', SensitiveAccessView.as_view(), name='admin-sensitive-access'),
+    path('admin/service-area/', AdminServiceAreaView.as_view(), name='admin-service-area'),
     path('rides/<int:ride_id>/payment-method/', RidePaymentMethodView.as_view(), name='ride-payment-method'),
     path('rides/<int:ride_id>/arrive/', RideArriveView.as_view(), name='ride-arrive'),
     path('rides/<int:ride_id>/start/', RideStartView.as_view(), name='ride-start'),
@@ -87,6 +103,7 @@ urlpatterns = [
     path('rides/<int:ride_id>/fare/', RideFareView.as_view(), name='ride-fare'),
     path('driver/income-summary/', DriverIncomeSummaryView.as_view(), name='driver-income-summary'),
     path('emergencies/<int:report_id>/', EmergencyDetailView.as_view(), name='emergency-detail'),
+    path('driver/emergency-reports/', DriverEmergencyReportListView.as_view(), name='driver-emergency-reports'),
     path('emergencies/', EmergencyCreateView.as_view(), name='emergency-create'),
     path('complaints/mine/', PassengerComplaintListView.as_view(), name='complaint-list-mine'),
     path('complaints/', PassengerComplaintCreateView.as_view(), name='complaint-create'),

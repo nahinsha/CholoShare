@@ -4,8 +4,9 @@ from threading import Barrier, Thread
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+from django.conf import settings
 from django.db import connection
-from django.test import TestCase, TransactionTestCase
+from django.test import TestCase, TransactionTestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -55,7 +56,120 @@ class Stage2SessionAndRequestRegressionTests(TestCase):
 
         self.assertEqual(response.status_code, 405)
         self.assertIn('csrftoken', response.cookies)
-        self.assertTrue(response.cookies['csrftoken']['secure'])
+        self.assertEqual(bool(response.cookies['csrftoken']['secure']), settings.CSRF_COOKIE_SECURE)
+
+    def test_development_http_logout_accepts_the_bootstrapped_csrf_cookie(self):
+        client = APIClient(enforce_csrf_checks=True)
+        client.get('/api/v1/auth/login/')
+        csrf = client.cookies['csrftoken'].value
+
+        response = client.generic(
+            'POST', '/api/v1/auth/logout/', data=b'',
+            content_type='application/json', secure=False,
+            HTTP_X_CSRFTOKEN=csrf,
+        )
+
+        self.assertEqual(response.status_code, 204, response.content)
+
+    def test_logout_revokes_only_the_current_device_session(self):
+        self.user.phone_verified_at = timezone.now()
+        self.user.save(update_fields=['phone_verified_at'])
+        token_version = self.user.token_version
+        access, refresh = issue_session(self.user)
+        other_access, other_refresh = issue_session(self.user)
+        client = APIClient(enforce_csrf_checks=True)
+        client.get('/api/v1/auth/login/')
+        csrf = client.cookies['csrftoken'].value
+        client.cookies[settings.REFRESH_COOKIE_NAME] = refresh
+        client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {access}',
+            HTTP_X_CSRFTOKEN=csrf,
+        )
+
+        rotation_response = client.generic(
+            'POST', '/api/v1/auth/refresh/', data=b'',
+            content_type='application/json', HTTP_X_CSRFTOKEN=csrf,
+        )
+        self.assertEqual(rotation_response.status_code, 200, rotation_response.content)
+        rotated_access = rotation_response.json()['data']['access_token']
+        rotated_refresh = client.cookies[settings.REFRESH_COOKIE_NAME].value
+        original_access_client = APIClient()
+        original_access_client.credentials(HTTP_AUTHORIZATION=f'Bearer {access}')
+        original_access_response = original_access_client.get('/api/v1/auth/me/')
+        client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {rotated_access}',
+            HTTP_X_CSRFTOKEN=csrf,
+        )
+        # A logout request can race with refresh rotation and still carry the
+        # just-revoked cookie. Its signed session ID must revoke the family.
+        client.cookies[settings.REFRESH_COOKIE_NAME] = refresh
+
+        logout_response = client.generic(
+            'POST', '/api/v1/auth/logout/', data=b'',
+            content_type='application/json', HTTP_X_CSRFTOKEN=csrf,
+        )
+        protected_response = client.get('/api/v1/auth/me/')
+        original_after_logout = original_access_client.get('/api/v1/auth/me/')
+        client.cookies[settings.REFRESH_COOKIE_NAME] = rotated_refresh
+        refresh_response = client.generic(
+            'POST', '/api/v1/auth/refresh/', data=b'',
+            content_type='application/json', HTTP_X_CSRFTOKEN=csrf,
+        )
+
+        other_client = APIClient(enforce_csrf_checks=True)
+        other_client.get('/api/v1/auth/login/')
+        other_csrf = other_client.cookies['csrftoken'].value
+        other_client.cookies[settings.REFRESH_COOKIE_NAME] = other_refresh
+        other_client.credentials(
+            HTTP_AUTHORIZATION=f'Bearer {other_access}',
+            HTTP_X_CSRFTOKEN=other_csrf,
+        )
+        other_protected_response = other_client.get('/api/v1/auth/me/')
+        other_refresh_response = other_client.generic(
+            'POST', '/api/v1/auth/refresh/', data=b'',
+            content_type='application/json', HTTP_X_CSRFTOKEN=other_csrf,
+        )
+
+        self.assertEqual(original_access_response.status_code, 200, original_access_response.content)
+        self.assertEqual(logout_response.status_code, 204, logout_response.content)
+        self.assertEqual(protected_response.status_code, 401)
+        self.assertEqual(original_after_logout.status_code, 401)
+        self.assertEqual(refresh_response.status_code, 401, refresh_response.content)
+        self.assertEqual(other_protected_response.status_code, 200, other_protected_response.content)
+        self.assertEqual(other_refresh_response.status_code, 200, other_refresh_response.content)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.token_version, token_version)
+
+    def test_production_cookie_settings_remain_secure(self):
+        with override_settings(CSRF_COOKIE_SECURE=True, REFRESH_COOKIE_SECURE=True):
+            client = APIClient(enforce_csrf_checks=True)
+            csrf_response = client.get('/api/v1/auth/login/', secure=True)
+            self.assertTrue(csrf_response.cookies['csrftoken']['secure'])
+
+    def test_cross_origin_frontend_proxy_requires_explicit_csrf_trust(self):
+        client = APIClient(enforce_csrf_checks=True)
+        client.get('/admin/login/')
+        csrf = client.cookies['csrftoken'].value
+        request = {
+            'phone_number': self.user.phone,
+            'password': 'wrong-password-is-not-the-csrf-test',
+        }
+
+        with override_settings(CSRF_TRUSTED_ORIGINS=[]):
+            untrusted = client.post(
+                '/api/v1/auth/login/', request, format='json',
+                HTTP_ORIGIN='http://127.0.0.1:5174', HTTP_X_CSRFTOKEN=csrf,
+            )
+        with override_settings(CSRF_TRUSTED_ORIGINS=['http://127.0.0.1:5174']):
+            trusted = client.post(
+                '/api/v1/auth/login/', request, format='json',
+                HTTP_ORIGIN='http://127.0.0.1:5174', HTTP_X_CSRFTOKEN=csrf,
+            )
+
+        self.assertEqual(untrusted.status_code, 403)
+        self.assertIn('CSRF', untrusted.content.decode())
+        self.assertEqual(trusted.status_code, 403)
+        self.assertIn('Phone number or password is incorrect.', trusted.content.decode())
 
     def test_refresh_and_logout_reject_non_empty_bodies(self):
         client = APIClient()

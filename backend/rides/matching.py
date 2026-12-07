@@ -1,4 +1,4 @@
-﻿"""Phase 1 corridor matching and transactional booking services."""
+"""Phase 1 corridor matching and transactional booking services."""
 
 import logging
 from datetime import timedelta
@@ -12,6 +12,7 @@ from notifications.models import Notification
 from vehicles.models import Vehicle
 
 from .models import Pool, PoolMembership, RideRequest, RideStatusHistory
+from .phase2 import haversine_metres, is_phase2, plan_pool_route, routes_compatible
 
 
 logger = logging.getLogger(__name__)
@@ -51,25 +52,43 @@ def _window_compatible(ride, members):
 
 
 def _vehicle_preferences_match(ride, vehicle):
+    ac_matches = (
+        ride.vehicle_preference != 'PRIVATE_CAR'
+        or ride.ac_preference in {'ANY', vehicle.ac_type}
+    )
     return (
         (ride.vehicle_preference == 'ANY' or ride.vehicle_preference == vehicle.vehicle_type)
-        and (ride.ac_preference in {'ANY', vehicle.ac_type})
-        and ride.pool_preference == 'ANY'
+        and ac_matches
+    )
+
+
+def _pool_gender_compatible(ride, pool, members):
+    """Enforce female-only preference and membership inside matching transactions."""
+    if ride.pool_preference == 'FEMALE_ONLY' and not pool.female_only:
+        return False
+    if not pool.female_only:
+        return True
+    if ride.passenger.gender != UserAccount.Gender.FEMALE:
+        return False
+    return all(
+        member.ride_request.passenger.gender == UserAccount.Gender.FEMALE
+        for member in members
     )
 
 
 def _candidate_pool_queryset(ride):
-    return Pool.objects.filter(
+    pools = Pool.objects.filter(
         status__in=[Pool.Status.OPEN, Pool.Status.ACCEPTED],
-        female_only=False,
-        poolmembership__ride_request__pickup_zone=ride.pickup_zone,
         poolmembership__closed_at__isnull=True,
     )
+    if not is_phase2():
+        pools = pools.filter(poolmembership__ride_request__pickup_zone=ride.pickup_zone)
+    return pools
 
 
 def find_compatible(ride):
     """Return a stable, read-only list of candidate OPEN/ACCEPTED pool IDs."""
-    if ride.status != RideRequest.Status.REQUESTED or ride.pool_preference != 'ANY':
+    if ride.status != RideRequest.Status.REQUESTED:
         return []
     candidates = []
     pools = _candidate_pool_queryset(ride).order_by('created_at', 'pk').distinct()
@@ -91,8 +110,15 @@ def find_compatible(ride):
             continue
         memberships = list(PoolMembership.objects.filter(
             pool_id=pool.pk, closed_at__isnull=True,
-        ).select_related('ride_request').order_by('ride_request_id'))
-        if not memberships or not _route_compatible(ride, memberships):
+        ).select_related('ride_request__passenger').order_by('ride_request_id'))
+        if not memberships:
+            continue
+        if is_phase2():
+            if not routes_compatible(ride, [item.ride_request for item in memberships], pool):
+                continue
+        elif not _route_compatible(ride, memberships):
+            continue
+        if not _pool_gender_compatible(ride, pool, memberships):
             continue
         if not _window_compatible(ride, memberships):
             continue
@@ -124,7 +150,9 @@ def _active_members(pool_id):
 
 def _book_into_pool(ride_id, pool_id):
     refs = Pool.objects.filter(pk=pool_id).values('vehicle_id', 'driver_id').first()
-    ride_ref = RideRequest.objects.filter(pk=ride_id).values('passenger_id').first()
+    ride_ref = RideRequest.objects.filter(pk=ride_id).values(
+        'passenger_id', 'pickup_lat', 'pickup_lng', 'dest_lat', 'dest_lng', 'route_geometry', 'distance_m',
+    ).first()
     if refs is None or ride_ref is None:
         return False
     vehicle_id, driver_id = refs['vehicle_id'], refs['driver_id']
@@ -147,7 +175,7 @@ def _book_into_pool(ride_id, pool_id):
                 pool_id=pool.pk, closed_at__isnull=True,
             ).values_list('ride_request_id', flat=True))
             ride_ids = sorted(set(ride_ids + [ride_id]))
-            rides = list(RideRequest.objects.filter(pk__in=ride_ids).order_by('pk')
+            rides = list(RideRequest.objects.filter(pk__in=ride_ids).select_related('passenger').order_by('pk')
                          .select_for_update(no_key=True, of=('self',)))
             rides_by_id = {row.pk: row for row in rides}
             ride = rides_by_id.get(ride_id)
@@ -176,7 +204,19 @@ def _book_into_pool(ride_id, pool_id):
                 type('MemberRef', (), {'ride_request': rides_by_id[m.ride_request_id], 'seats': m.seats})
                 for m in memberships if m.ride_request_id in rides_by_id
             ]
-            if not member_rows or not _route_compatible(ride, member_rows) or not _window_compatible(ride, member_rows):
+            if not member_rows or not _window_compatible(ride, member_rows):
+                return False
+            route_plan = None
+            if is_phase2():
+                member_rides = [rides_by_id[item.ride_request_id] for item in memberships]
+                if not routes_compatible(ride, member_rides, pool):
+                    return False
+                route_plan = plan_pool_route(ride, member_rides, pool)
+                if route_plan is None:
+                    return False
+            elif not _route_compatible(ride, member_rows):
+                return False
+            if not _pool_gender_compatible(ride, pool, member_rows):
                 return False
             if any(not _vehicle_preferences_match(item.ride_request, vehicle) for item in member_rows):
                 return False
@@ -230,7 +270,13 @@ def _book_into_pool(ride_id, pool_id):
                 )
             pool.seats_taken += new_membership.seats
             pool.updated_at = now
-            pool.save(update_fields=['seats_taken', 'updated_at'])
+            update_fields = ['seats_taken', 'updated_at']
+            if route_plan is not None:
+                pool.route_geometry = route_plan['geometry']
+                pool.route_distance_m = route_plan['distance_m']
+                pool.route_stops = route_plan['stops']
+                update_fields += ['route_geometry', 'route_distance_m', 'route_stops']
+            pool.save(update_fields=update_fields)
             return True
     except IntegrityError:
         # Another matcher may have won the same ride, seat, or vehicle race.
@@ -238,7 +284,7 @@ def _book_into_pool(ride_id, pool_id):
 
 
 def _create_pool_for_ride(ride_id):
-    ride_ref = RideRequest.objects.filter(pk=ride_id).values('passenger_id').first()
+    ride_ref = RideRequest.objects.filter(pk=ride_id).values('passenger_id', 'pickup_lat', 'pickup_lng').first()
     if ride_ref is None:
         return False
     vehicle_rows = Vehicle.objects.filter(
@@ -254,7 +300,27 @@ def _create_pool_for_ride(ride_id):
             Pool.Status.STARTED, Pool.Status.INTERRUPTED,
         ]).values('vehicle_id')
     ).order_by('pk')
-    for vehicle_ref in vehicle_rows.values('pk', 'driver_id', 'capacity', 'vehicle_type', 'ac_type'):
+    ordered_vehicles = list(vehicle_rows.values('pk', 'driver_id', 'capacity', 'vehicle_type', 'ac_type'))
+    if is_phase2():
+        now = timezone.now()
+        viable = []
+        for vehicle_ref in ordered_vehicles:
+            profile = DriverProfile.objects.filter(user_id=vehicle_ref['driver_id'], is_online=True).first()
+            if (
+                profile is None or profile.online_snapshot_at is None
+                or profile.online_snapshot_at < now - timedelta(minutes=2)
+                or profile.online_snapshot_at > now
+                or profile.online_snapshot_lat is None or profile.online_snapshot_lng is None
+            ):
+                continue
+            distance = haversine_metres(
+                float(ride_ref['pickup_lat']), float(ride_ref['pickup_lng']),
+                float(profile.online_snapshot_lat), float(profile.online_snapshot_lng),
+            )
+            if distance <= 5000:
+                viable.append((distance, vehicle_ref['pk'], vehicle_ref))
+        ordered_vehicles = [item[2] for item in sorted(viable)[:3]]
+    for vehicle_ref in ordered_vehicles:
         if ride_ref['passenger_id'] == vehicle_ref['driver_id']:
             continue
         try:
@@ -268,14 +334,26 @@ def _create_pool_for_ride(ride_id):
                 if len(users) != len(set([vehicle.driver_id, ride_ref['passenger_id']])):
                     continue
                 driver = users[vehicle.driver_id]
+                profile = DriverProfile.objects.select_for_update().filter(user_id=driver.pk, is_online=True).first()
                 if (
                     driver.status != UserAccount.Status.ACTIVE or not driver.is_active or driver.suspended_at is not None
                     or driver.phone_verified_at is None
-                    or not DriverProfile.objects.filter(user_id=driver.pk, is_online=True).exists()
+                    or profile is None
                     or Pool.objects.filter(vehicle_id=vehicle.pk, status__in=[
                         Pool.Status.OPEN, Pool.Status.ACCEPTED, Pool.Status.DRIVER_ARRIVED,
                         Pool.Status.STARTED, Pool.Status.INTERRUPTED,
                     ]).exists()
+                ):
+                    continue
+                if is_phase2() and (
+                    profile.online_snapshot_at is None
+                    or profile.online_snapshot_at < timezone.now() - timedelta(minutes=2)
+                    or profile.online_snapshot_at > timezone.now()
+                    or profile.online_snapshot_lat is None or profile.online_snapshot_lng is None
+                    or haversine_metres(
+                        float(ride_ref['pickup_lat']), float(ride_ref['pickup_lng']),
+                        float(profile.online_snapshot_lat), float(profile.online_snapshot_lng),
+                    ) > 5000
                 ):
                     continue
                 ride = RideRequest.objects.select_for_update(no_key=True, of=('self',)).filter(
@@ -287,6 +365,7 @@ def _create_pool_for_ride(ride_id):
                     or passenger is None or passenger.role != UserAccount.Role.PASSENGER
                     or passenger.status != UserAccount.Status.ACTIVE or not passenger.is_active
                     or passenger.suspended_at is not None or passenger.phone_verified_at is None
+                    or (ride.pool_preference == 'FEMALE_ONLY' and passenger.gender != UserAccount.Gender.FEMALE)
                     or PoolMembership.objects.filter(ride_request_id=ride.pk, closed_at__isnull=True).exists()
                     or not _vehicle_preferences_match(ride, vehicle)
                     or PoolMembership.objects.filter(
@@ -297,8 +376,20 @@ def _create_pool_for_ride(ride_id):
                     continue
                 pool = Pool.objects.create(
                     vehicle_id=vehicle.pk, driver_id=driver.pk, status=Pool.Status.OPEN,
-                    capacity_snapshot=vehicle.capacity, seats_taken=ride.seats, female_only=False,
+                    capacity_snapshot=vehicle.capacity, seats_taken=ride.seats,
+                    female_only=(ride.pool_preference == 'FEMALE_ONLY'),
+                    route_geometry=ride.route_geometry if is_phase2() else None,
+                    route_distance_m=ride.distance_m if is_phase2() else None,
+                    route_stops=([
+                        {'kind': 'PICKUP', 'ride_id': str(ride.pk), 'latitude': float(ride.pickup_lat), 'longitude': float(ride.pickup_lng)},
+                        {'kind': 'DROPOFF', 'ride_id': str(ride.pk), 'latitude': float(ride.dest_lat), 'longitude': float(ride.dest_lng)},
+                    ] if is_phase2() else None),
                 )
+                if is_phase2():
+                    profile.online_snapshot_lat = None
+                    profile.online_snapshot_lng = None
+                    profile.online_snapshot_at = None
+                    profile.save(update_fields=['online_snapshot_lat', 'online_snapshot_lng', 'online_snapshot_at'])
                 subtotal, discount, final = fare_poisha(ride.distance_m, 1)
                 membership = PoolMembership.objects.create(
                     pool_id=pool.pk, ride_request_id=ride.pk, seats=ride.seats,
@@ -325,7 +416,7 @@ def _create_pool_for_ride(ride_id):
 
 def match_ride(ride_id):
     ride = RideRequest.objects.filter(pk=ride_id, status=RideRequest.Status.REQUESTED).first()
-    if ride is None or ride.pool_preference != 'ANY':
+    if ride is None:
         return None
     for pool_id in find_compatible(ride):
         if _book_into_pool(ride.pk, pool_id):
@@ -339,11 +430,10 @@ def match_ride(ride_id):
 
 def match_waiting(*, limit=None):
     """Retry queued requests in server queue order; each booking has its own transaction."""
-    ids = RideRequest.objects.filter(
-        status=RideRequest.Status.REQUESTED,
-        pickup_zone__isnull=False,
-        destination_zone__isnull=False,
-    ).order_by('queued_at', 'pk').values_list('pk', flat=True)
+    waiting = RideRequest.objects.filter(status=RideRequest.Status.REQUESTED)
+    if not is_phase2():
+        waiting = waiting.filter(pickup_zone__isnull=False, destination_zone__isnull=False)
+    ids = waiting.order_by('queued_at', 'pk').values_list('pk', flat=True)
     if limit is not None:
         ids = ids[:limit]
     results = []

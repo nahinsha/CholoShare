@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.http import HttpResponse
 from django.middleware.csrf import CsrfViewMiddleware, get_token
 from rest_framework.exceptions import PermissionDenied
@@ -17,7 +18,7 @@ def set_csrf_cookie(response, request):
         'csrftoken',
         token,
         httponly=False,
-        secure=True,
+        secure=settings.CSRF_COOKIE_SECURE,
         samesite='Lax',
         path='/',
     )

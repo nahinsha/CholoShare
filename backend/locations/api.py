@@ -17,6 +17,8 @@ from accounts.models import UserAccount
 from api.exceptions import ContractError
 from api.permissions import ContractAccessPermission, FULL
 from api.responses import success
+from rides.geo import MAX_ZONE_SNAP_METRES, ZoneCentersUnavailable, _zone_centers
+from rides.phase2 import ServiceAreaUnavailable, active_service_area, is_phase2
 
 
 SEARCH_CACHE_SECONDS = 24 * 60 * 60
@@ -28,6 +30,10 @@ class LocationProviderUnavailable(Exception):
 
 
 class InvalidProviderResponse(Exception):
+    pass
+
+
+class LocationProviderRateLimited(LocationProviderUnavailable):
     pass
 
 
@@ -79,12 +85,13 @@ def _rate_gate(provider, interval):
     key = f'choloshares:location-provider:{provider}:next-request'
     now = time.time()
     if not cache.add(key, now, timeout=interval):
-        raise LocationProviderUnavailable()
+        raise LocationProviderRateLimited()
 
 
-def _get_json(provider, path, params):
+def _get_json(provider, path, params, *, enforce_min_interval=True):
     base_url, user_agent, interval = _provider_settings(provider)
-    _rate_gate(provider, interval)
+    if enforce_min_interval:
+        _rate_gate(provider, interval)
     url = urljoin(base_url, path.lstrip('/')) + '?' + urlencode(params)
     request = Request(url, headers={
         'Accept': 'application/json',
@@ -130,6 +137,58 @@ class LocationView(APIView):
         return request.user
 
 
+class ZoneMetadataView(LocationView):
+    """Expose the server-configured Phase 1 zone centers to eligible clients."""
+
+    def get(self, request):
+        self._require_user(request)
+        try:
+            centers = _zone_centers()
+        except ZoneCentersUnavailable as exc:
+            raise ContractError(
+                'Phase 1 zone metadata is temporarily unavailable.',
+                code='ZONE_METADATA_UNAVAILABLE', status_code=503,
+            ) from exc
+        return success({
+            'zones': [
+                {
+                    'id': zone_id,
+                    'latitude': latitude,
+                    'longitude': longitude,
+                }
+                for zone_id, (latitude, longitude) in sorted(centers.items())
+            ],
+            'maximum_snap_distance_metres': MAX_ZONE_SNAP_METRES,
+        })
+
+
+class ServiceAreaView(LocationView):
+    """Return the configured public service boundary for map guidance."""
+
+    def get(self, request):
+        self._require_user(request)
+        if not is_phase2():
+            try:
+                centers = _zone_centers()
+            except ZoneCentersUnavailable:
+                centers = {}
+            return success({
+                'phase': 'PHASE1', 'geometry': None,
+                'zones': [{'id': key, 'latitude': value[0], 'longitude': value[1]} for key, value in sorted(centers.items())],
+                'maximum_snap_distance_metres': MAX_ZONE_SNAP_METRES,
+            })
+        try:
+            area = active_service_area()
+        except ServiceAreaUnavailable as exc:
+            raise ContractError(
+                'The Phase 2 service area is not configured.',
+                code='SERVICE_AREA_UNAVAILABLE', status_code=503,
+            ) from exc
+        from rides.models import ServiceArea
+        record = ServiceArea.objects.filter(pk=1).first()
+        return success({'phase': 'PHASE2', 'geometry': record.geometry, 'version': record.version})
+
+
 class LocationSearchView(LocationView):
     def get(self, request):
         self._require_user(request)
@@ -145,12 +204,16 @@ class LocationSearchView(LocationView):
                 fields={'q': ['Must be a non-empty string.']},
             )
         normalized = ' '.join(unicodedata.normalize('NFC', query).split()).casefold()
-        cache_key = f'choloshares:nominatim:search:{normalized}'
+        cache_key = f'choloshares:nominatim:search:countrycodes:bd:{normalized}'
         cached = cache.get(cache_key)
         if cached is not None:
             return success(cached, meta={'next_cursor': None})
         try:
-            payload = _get_json('NOMINATIM', 'search', {'q': query.strip(), 'format': 'jsonv2'})
+            payload = _get_json('NOMINATIM', 'search', {
+                'q': query.strip(),
+                'format': 'jsonv2',
+                'countrycodes': 'bd',
+            })
             if not isinstance(payload, list):
                 raise InvalidProviderResponse()
             results = []
@@ -241,36 +304,12 @@ class RoutePreviewView(LocationView):
             raise ContractError('The request contains invalid coordinates.', code='VALIDATION_ERROR', fields=fields)
         origin = points['origin']
         destination = points['destination']
-        coordinates = f'{origin[1]},{origin[0]};{destination[1]},{destination[0]}'
         try:
-            payload = _get_json('OSRM', f'route/v1/driving/{coordinates}', {
-                'overview': 'full', 'geometries': 'geojson', 'steps': 'false',
-            })
-            if not isinstance(payload, dict) or payload.get('code') != 'Ok':
-                raise InvalidProviderResponse()
-            routes = payload.get('routes')
-            if not isinstance(routes, list) or not routes:
-                raise InvalidProviderResponse()
-            route = routes[0]
-            if not isinstance(route, dict):
-                raise InvalidProviderResponse()
-            distance_m = route.get('distance')
-            geometry = route.get('geometry')
-            if (
-                isinstance(distance_m, bool) or not isinstance(distance_m, (int, float))
-                or not math.isfinite(distance_m) or distance_m <= 0
-                or not isinstance(geometry, dict) or geometry.get('type') != 'LineString'
-                or not isinstance(geometry.get('coordinates'), list)
-            ):
-                raise InvalidProviderResponse()
-            coords = geometry['coordinates']
-            if not coords or any(
-                not isinstance(point, list) or len(point) < 2
-                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) for v in point[:2])
-                or not -180 <= point[0] <= 180 or not -90 <= point[1] <= 90
-                for point in coords
-            ):
-                raise InvalidProviderResponse()
-        except (LocationProviderUnavailable, InvalidProviderResponse) as exc:
-            _raise_provider_error(exc)
-        return success({'distance_m': distance_m, 'geometry': geometry})
+            from rides.phase2 import RouteUnavailable, route as routed_trip
+            result = routed_trip([origin, destination])
+        except RouteUnavailable as exc:
+            raise ContractError(
+                'The location provider is temporarily unavailable.',
+                code='PROVIDER_UNAVAILABLE', status_code=503,
+            ) from exc
+        return success({'distance_m': result['distance_m'], 'geometry': result['geometry']})

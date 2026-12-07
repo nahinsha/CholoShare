@@ -242,7 +242,13 @@ def request_account_deletion(user_id):
             if profile and profile.is_online:
                 profile.is_online = False
                 profile.online_changed_at = now
-                profile.save(update_fields=['is_online', 'online_changed_at'])
+                profile.online_snapshot_lat = None
+                profile.online_snapshot_lng = None
+                profile.online_snapshot_at = None
+                profile.save(update_fields=[
+                    'is_online', 'online_changed_at', 'online_snapshot_lat',
+                    'online_snapshot_lng', 'online_snapshot_at',
+                ])
 
         user.status = UserAccount.Status.DELETION_PENDING
         user.deletion_requested_at = now
@@ -258,7 +264,7 @@ def request_account_deletion(user_id):
         return user
 
 
-def set_driver_availability(user_id, *, online, reason=None):
+def set_driver_availability(user_id, *, online, reason=None, location=None):
     """Apply DRV-01/02 under Vehicle -> User -> Pool -> Ride locking."""
     with transaction.atomic():
         vehicle = _lock_driver_vehicle(user_id)
@@ -275,6 +281,14 @@ def set_driver_availability(user_id, *, online, reason=None):
 
         now = timezone.now()
         if online:
+            if (
+                not isinstance(location, (list, tuple)) or len(location) != 2
+                or any(value is None for value in location)
+            ):
+                raise ContractError(
+                    'A current location is required to go online.',
+                    code='VALIDATION_ERROR', status_code=400,
+                )
             if vehicle is None or vehicle.status != Vehicle.Status.ACTIVE:
                 raise ContractError(
                     'An active, non-suspended vehicle is required to go online.',
@@ -285,7 +299,13 @@ def set_driver_availability(user_id, *, online, reason=None):
             if not profile.is_online:
                 profile.is_online = True
                 profile.online_changed_at = now
-                profile.save(update_fields=['is_online', 'online_changed_at'])
+                profile.online_snapshot_lat = location[0]
+                profile.online_snapshot_lng = location[1]
+                profile.online_snapshot_at = now
+                profile.save(update_fields=[
+                    'is_online', 'online_changed_at', 'online_snapshot_lat',
+                    'online_snapshot_lng', 'online_snapshot_at',
+                ])
             from rides.matching import schedule_matching
             schedule_matching()
             return profile, None
@@ -314,7 +334,13 @@ def set_driver_availability(user_id, *, online, reason=None):
         if profile.is_online:
             profile.is_online = False
             profile.online_changed_at = now
-            profile.save(update_fields=['is_online', 'online_changed_at'])
+        profile.online_snapshot_lat = None
+        profile.online_snapshot_lng = None
+        profile.online_snapshot_at = None
+        profile.save(update_fields=[
+            'is_online', 'online_changed_at', 'online_snapshot_lat',
+            'online_snapshot_lng', 'online_snapshot_at',
+        ])
         if unassigned_pool_id is not None:
             from rides.matching import schedule_matching
             schedule_matching()

@@ -1,4 +1,4 @@
-from datetime import timezone as datetime_timezone
+from datetime import timedelta, timezone as datetime_timezone
 
 from django.db import transaction
 from django.db.models import Q
@@ -7,16 +7,17 @@ from rest_framework import status
 from rest_framework.exceptions import NotFound
 from rest_framework.views import APIView
 
-from accounts.models import UserAccount
+from accounts.models import DriverProfile, UserAccount
 from api.exceptions import ContractError
 from api.pagination import cursor_page
 from api.permissions import AdminPermission
 from api.responses import success
-from rides.models import Pool, PoolMembership
+from rides.models import Pool, PoolMembership, RideLocationSample, ServiceArea
+from rides.phase2 import save_service_area
 from rides.models import RideRequest, RideStatusHistory
 from safety.models import ComplaintNote, DriverComplaint, EmergencyReport, EmergencyReportRide
 from vehicles.models import Vehicle
-from .models import AdminAuditLog
+from .models import AdminAuditLog, SecurityEvent
 from .services import admin_cancel_ride, decide_complaint, force_unassign_pool, suspend_user, suspend_vehicle
 
 
@@ -34,6 +35,37 @@ def _complaint_data(complaint):
         'decision_note': complaint.decision_note,
         'admin_message': complaint.admin_message,
         'decided_at': _utc(complaint.decided_at),
+    }
+
+
+def _complaint_queue_item(complaint, users, notes):
+    complainant = users.get(complaint.complainant_id)
+    driver = users.get(complaint.driver_id)
+    return {
+        'id': str(complaint.pk),
+        'ride_id': str(complaint.ride_request_id),
+        'pool_id': str(complaint.pool_id),
+        'complainant_id': str(complaint.complainant_id),
+        'complainant_name': complainant.full_name if complainant else None,
+        'driver_id': str(complaint.driver_id),
+        'driver_name': driver.full_name if driver else None,
+        'category': complaint.category,
+        'description': complaint.description,
+        'status': complaint.status,
+        'decision': complaint.decision,
+        'decision_note': complaint.decision_note,
+        'admin_message': complaint.admin_message,
+        'created_at': _utc(complaint.created_at),
+        'decided_at': _utc(complaint.decided_at),
+        'notes': [
+            {
+                'id': str(note.pk),
+                'admin_id': str(note.admin_id),
+                'note': note.note,
+                'created_at': _utc(note.created_at),
+            }
+            for note in notes
+        ],
     }
 
 
@@ -416,8 +448,10 @@ class AdminUsersView(APIView):
     permission_classes = [AdminPermission]
 
     def get(self, request):
-        allowed_params = {'ride_id', 'pool_id', 'cursor', 'limit'}
-        if set(request.query_params) - allowed_params:
+        allowed_params = {'ride_id', 'pool_id', 'q', 'role', 'account_status', 'is_suspended', 'cursor', 'limit'}
+        if set(request.query_params) - allowed_params or any(
+            len(request.query_params.getlist(key)) != 1 for key in request.query_params
+        ):
             raise ContractError(
                 'The request contains invalid filters.',
                 code='VALIDATION_ERROR',
@@ -425,6 +459,76 @@ class AdminUsersView(APIView):
             )
         ride_values = request.query_params.getlist('ride_id')
         pool_values = request.query_params.getlist('pool_id')
+        query_values = request.query_params.getlist('q')
+        role_values = request.query_params.getlist('role')
+        status_values = request.query_params.getlist('account_status')
+        suspended_values = request.query_params.getlist('is_suspended')
+        has_search = any((query_values, role_values, status_values, suspended_values))
+        if has_search and (ride_values or pool_values):
+            if ride_values or pool_values:
+                raise ContractError(
+                    'Search filters cannot be combined with ride or pool context.',
+                    code='VALIDATION_ERROR',
+                    fields={'non_field_errors': ['Use either user search filters or one participant context.']},
+                )
+            if any(len(values) > 1 for values in (query_values, role_values, status_values, suspended_values)):
+                raise ContractError(
+                    'Supply each search filter at most once.',
+                    code='VALIDATION_ERROR',
+                    fields={'non_field_errors': ['Duplicate search filters are not accepted.']},
+                )
+            users = UserAccount.objects.filter(
+                role__in=(UserAccount.Role.PASSENGER, UserAccount.Role.DRIVER),
+            ).exclude(status=UserAccount.Status.ANONYMIZED)
+            query = query_values[0].strip() if query_values else ''
+            if len(query) > 150:
+                raise ContractError(
+                    'The request contains invalid filters.',
+                    code='VALIDATION_ERROR',
+                    fields={'q': ['Must be 150 characters or fewer.']},
+                )
+            if query:
+                search_query = Q(full_name__icontains=query)
+                if query.isdecimal():
+                    search_query |= Q(pk=int(query))
+                users = users.filter(search_query)
+            if role_values:
+                role = role_values[0]
+                if role not in (UserAccount.Role.PASSENGER, UserAccount.Role.DRIVER):
+                    raise ContractError(
+                        'The request contains invalid filters.',
+                        code='VALIDATION_ERROR',
+                        fields={'role': ['Choose a supported account role.']},
+                    )
+                users = users.filter(role=role)
+            if status_values:
+                account_status = status_values[0]
+                if account_status not in (UserAccount.Status.ACTIVE, UserAccount.Status.DELETION_PENDING):
+                    raise ContractError(
+                        'The request contains invalid filters.',
+                        code='VALIDATION_ERROR',
+                        fields={'account_status': ['Choose a supported account status.']},
+                    )
+                users = users.filter(status=account_status)
+            if suspended_values:
+                if suspended_values[0] not in {'true', 'false'}:
+                    raise ContractError(
+                        'The request contains invalid filters.',
+                        code='VALIDATION_ERROR',
+                        fields={'is_suspended': ['Choose true or false.']},
+                    )
+                users = users.filter(suspended_at__isnull=suspended_values[0] == 'false')
+            rows, next_cursor = cursor_page(users, request)
+            return success(
+                [{
+                    'id': str(user.pk),
+                    'full_name': user.full_name,
+                    'role': user.role,
+                    'account_status': user.status,
+                    'is_suspended': user.suspended_at is not None,
+                } for user in rows],
+                meta={'next_cursor': next_cursor},
+            )
         if len(ride_values) > 1 or len(pool_values) > 1:
             raise ContractError(
                 'Supply each context filter at most once.',
@@ -486,6 +590,185 @@ class AdminUsersView(APIView):
         )
 
 
+class AdminVehicleListView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        vehicles, next_cursor = cursor_page(
+            Vehicle.objects.select_related('driver'), request,
+            timestamp_field='created_at',
+        )
+        return success(
+            [{
+                'id': str(vehicle.pk),
+                'driver_id': str(vehicle.driver_id),
+                'driver_name': vehicle.driver.full_name,
+                'vehicle_type': vehicle.vehicle_type,
+                'model_name': vehicle.model_name,
+                'ac_type': vehicle.ac_type,
+                'capacity': vehicle.capacity,
+                'status': vehicle.status,
+                'created_at': _utc(vehicle.created_at),
+            } for vehicle in vehicles],
+            meta={'next_cursor': next_cursor},
+        )
+
+
+class AdminDriverListView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        drivers, next_cursor = cursor_page(
+            UserAccount.objects.filter(role=UserAccount.Role.DRIVER),
+            request, timestamp_field='created_at',
+        )
+        driver_ids = [row.pk for row in drivers]
+        vehicles = {
+            vehicle.driver_id: vehicle
+            for vehicle in Vehicle.objects.filter(driver_id__in=driver_ids)
+        }
+        availability = {
+            profile.user_id: profile.is_online
+            for profile in DriverProfile.objects.filter(user_id__in=driver_ids)
+        }
+        return success([{
+            'id': str(driver.pk),
+            'full_name': driver.full_name,
+            'account_status': driver.status,
+            'is_suspended': driver.suspended_at is not None,
+            'availability': 'ONLINE' if availability.get(driver.pk, False) else 'OFFLINE',
+            'vehicle_id': str(vehicles[driver.pk].pk) if driver.pk in vehicles else None,
+            'vehicle_type': vehicles[driver.pk].vehicle_type if driver.pk in vehicles else None,
+            'vehicle_status': vehicles[driver.pk].status if driver.pk in vehicles else None,
+        } for driver in drivers], meta={'next_cursor': next_cursor})
+
+
+class AdminDeferredPurgeListView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        now = timezone.now()
+        due = UserAccount.objects.filter(
+            status=UserAccount.Status.DELETION_PENDING,
+            grace_started_at__lte=now - timedelta(days=15),
+        ).order_by('grace_started_at', 'pk')
+        rows, next_cursor = cursor_page(
+            due, request, timestamp_field='grace_started_at',
+        )
+        pending_complaints = DriverComplaint.objects.filter(
+            status__in=[DriverComplaint.Status.OPEN, DriverComplaint.Status.UNDER_REVIEW],
+        )
+        pending_emergencies = EmergencyReport.objects.filter(resolved_at__isnull=True)
+        result = []
+        from accounts.services import restore_deadline
+        for user in rows:
+            complaint_rows = pending_complaints.filter(
+                Q(driver_id=user.pk) | Q(complainant_id=user.pk),
+            ).order_by('pk')
+            user_pool_ids = Pool.objects.filter(driver_id=user.pk).values_list('pk', flat=True)
+            user_ride_ids = RideRequest.objects.filter(passenger_id=user.pk).values_list('pk', flat=True)
+            user_emergency_ride_ids = EmergencyReportRide.objects.filter(
+                ride_request_id__in=user_ride_ids,
+            ).values_list('emergency_report_id', flat=True)
+            emergency_rows = pending_emergencies.filter(
+                Q(reported_by_id=user.pk)
+                | Q(pool_id__in=user_pool_ids)
+                | Q(pk__in=user_emergency_ride_ids)
+            ).order_by('pk')
+            holds = [
+                {'type': 'COMPLAINT', 'id': str(item.pk), 'status': item.status}
+                for item in complaint_rows
+            ] + [
+                {'type': 'EMERGENCY_REPORT', 'id': str(item.pk), 'status': 'OPEN'}
+                for item in emergency_rows
+            ]
+            if not holds:
+                continue
+            result.append({
+                'user_id': str(user.pk),
+                'role': user.role,
+                'account_status': user.status,
+                'deletion_requested_at': _utc(user.deletion_requested_at),
+                'grace_started_at': _utc(user.grace_started_at),
+                'restore_deadline': _utc(restore_deadline(user.grace_started_at)),
+                'holds': holds,
+            })
+        return success(result, meta={'next_cursor': next_cursor})
+
+
+class AdminRideListView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        rows, next_cursor = cursor_page(
+            RideRequest.objects.select_related('passenger'), request,
+            timestamp_field='requested_at',
+        )
+        return success([{
+            'id': str(ride.pk),
+            'status': ride.status,
+            'passenger_id': str(ride.passenger_id),
+            'passenger_name': ride.passenger.full_name,
+            'seats': ride.seats,
+            'pickup_zone': ride.pickup_zone,
+            'destination_zone': ride.destination_zone,
+            'completion_flag_code': ride.completion_flag_code,
+            'requested_at': _utc(ride.requested_at),
+        } for ride in rows], meta={'next_cursor': next_cursor})
+
+
+class AdminPoolListView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        rows, next_cursor = cursor_page(Pool.objects.all(), request)
+        user_ids = {row.driver_id for row in rows}
+        vehicle_ids = {row.vehicle_id for row in rows}
+        drivers = UserAccount.objects.in_bulk(user_ids)
+        vehicles = Vehicle.objects.in_bulk(vehicle_ids)
+        return success([{
+            'id': str(pool.pk),
+            'status': pool.status,
+            'driver_id': str(pool.driver_id),
+            'driver_name': drivers[pool.driver_id].full_name if pool.driver_id in drivers else None,
+            'vehicle_id': str(pool.vehicle_id),
+            'vehicle_type': vehicles[pool.vehicle_id].vehicle_type if pool.vehicle_id in vehicles else None,
+            'seats_taken': pool.seats_taken,
+            'capacity': pool.capacity_snapshot,
+            'created_at': _utc(pool.created_at),
+        } for pool in rows], meta={'next_cursor': next_cursor})
+
+
+class AdminComplaintQueueView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        complaints, next_cursor = cursor_page(
+            DriverComplaint.objects.all(), request,
+        )
+        user_ids = {
+            user_id
+            for complaint in complaints
+            for user_id in (complaint.complainant_id, complaint.driver_id)
+        }
+        users = UserAccount.objects.in_bulk(user_ids)
+        note_rows = ComplaintNote.objects.filter(
+            complaint_id__in=[complaint.pk for complaint in complaints],
+        ).order_by('created_at', 'pk')
+        notes_by_complaint = {}
+        for note in note_rows:
+            notes_by_complaint.setdefault(note.complaint_id, []).append(note)
+        return success(
+            [
+                _complaint_queue_item(
+                    complaint, users, notes_by_complaint.get(complaint.pk, []),
+                )
+                for complaint in complaints
+            ],
+            meta={'next_cursor': next_cursor},
+        )
+
+
 class AdminRideDetailView(APIView):
     permission_classes = [AdminPermission]
 
@@ -514,7 +797,26 @@ class AdminEmergencyQueueView(APIView):
     permission_classes = [AdminPermission]
 
     def get(self, request):
-        rows, next_cursor = cursor_page(EmergencyReport.objects.all(), request)
+        rows, next_cursor = cursor_page(EmergencyReport.objects.select_related('resolved_by'), request)
+        report_ids = [report.pk for report in rows]
+        links = list(EmergencyReportRide.objects.filter(
+            emergency_report_id__in=report_ids,
+        ).order_by('emergency_report_id', 'ride_request_id'))
+        rides = {
+            ride.pk: ride for ride in RideRequest.objects.filter(
+                pk__in=[link.ride_request_id for link in links],
+            ).select_related('passenger')
+        }
+        rides_by_report = {}
+        for link in links:
+            ride = rides.get(link.ride_request_id)
+            if ride is not None:
+                rides_by_report.setdefault(link.emergency_report_id, []).append({
+                    'ride_id': str(ride.pk),
+                    'status': ride.status,
+                    'passenger_id': str(ride.passenger_id),
+                    'passenger_name': ride.passenger.full_name,
+                })
         return success(
             [{
                 'id': str(report.pk),
@@ -522,7 +824,12 @@ class AdminEmergencyQueueView(APIView):
                 'reported_by_id': str(report.reported_by_id),
                 'created_at': _utc(report.created_at),
                 'resolved_at': _utc(report.resolved_at),
+                'resolved_by': (
+                    {'id': str(report.resolved_by_id), 'full_name': report.resolved_by.full_name}
+                    if report.resolved_by_id else None
+                ),
                 'status': 'RESOLVED' if report.resolved_at else 'OPEN',
+                'related_rides': rides_by_report.get(report.pk, []),
             } for report in rows],
             meta={'next_cursor': next_cursor},
         )
@@ -532,10 +839,12 @@ class AdminAuditLogView(APIView):
     permission_classes = [AdminPermission]
 
     def get(self, request):
-        rows, next_cursor = cursor_page(AdminAuditLog.objects.all(), request)
+        rows, next_cursor = cursor_page(AdminAuditLog.objects.select_related('admin'), request)
         return success(
             [{
                 'id': str(entry.pk),
+                'actor_id': str(entry.admin_id),
+                'actor_name': entry.admin.full_name,
                 'action': entry.action,
                 'target_type': entry.target_type,
                 'target_id': str(entry.target_id),
@@ -544,6 +853,95 @@ class AdminAuditLogView(APIView):
             } for entry in rows],
             meta={'next_cursor': next_cursor},
         )
+
+
+class AdminSecurityEventListView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        if set(request.query_params) - {'cursor', 'limit'} or any(
+            len(request.query_params.getlist(key)) != 1 for key in request.query_params
+        ):
+            raise ContractError(
+                'The request contains unsupported query parameters.',
+                code='VALIDATION_ERROR',
+                fields={'query_params': ['Only cursor and limit may be supplied once.']},
+            )
+        rows, next_cursor = cursor_page(
+            SecurityEvent.objects.filter(last_seen_at__gte=timezone.now() - timedelta(days=90)),
+            request,
+            timestamp_field='first_seen_at',
+        )
+        return success(
+            [{
+                'id': str(row.pk),
+                'ip': str(row.ip),
+                'endpoint': row.endpoint,
+                'method': row.method,
+                'event_type': row.event_type,
+                'user_id': str(row.user_id) if row.user_id is not None else None,
+                'status_code': row.status_code,
+                'minute_bucket': _utc(row.minute_bucket),
+                'attempt_count': row.attempt_count,
+                'unauthenticated_count': row.unauthenticated_count,
+                'admin_denied_count': row.admin_denied_count,
+                'other_count': row.other_count,
+                'first_seen_at': _utc(row.first_seen_at),
+                'last_seen_at': _utc(row.last_seen_at),
+            } for row in rows],
+            meta={'next_cursor': next_cursor},
+        )
+
+
+class AdminServiceAreaView(APIView):
+    permission_classes = [AdminPermission]
+
+    def get(self, request):
+        area = ServiceArea.objects.filter(pk=1).first()
+        if area is None:
+            return success({'configured': False, 'geometry': None, 'version': None, 'updated_at': None})
+        return success({
+            'configured': True,
+            'geometry': area.geometry,
+            'version': area.version,
+            'updated_at': _utc(area.updated_at),
+        })
+
+    def put(self, request):
+        if not isinstance(request.data, dict) or set(request.data) != {'geometry', 'reason'}:
+            raise ContractError(
+                'The request must contain a GeoJSON geometry and an audit reason.',
+                code='VALIDATION_ERROR', fields={
+                    'geometry': ['Required.'], 'reason': ['Required; other fields are not accepted.'],
+                },
+            )
+        reason = request.data.get('reason')
+        if not isinstance(reason, str) or not reason.strip():
+            raise ContractError(
+                'The request contains invalid fields.',
+                code='VALIDATION_ERROR', fields={'reason': ['Must be non-empty.']},
+            )
+        try:
+            with transaction.atomic():
+                area = save_service_area(geometry=request.data['geometry'], admin=request.user)
+                AdminAuditLog.objects.create(
+                    admin=request.user,
+                    action=AdminAuditLog.Action.SERVICE_AREA_UPDATE,
+                    target_type=AdminAuditLog.TargetType.SERVICE_AREA,
+                    target_id=area.pk,
+                    reason=reason.strip(),
+                    metadata={'version': area.version},
+                )
+        except ValueError as exc:
+            raise ContractError(
+                str(exc), code='VALIDATION_ERROR', fields={'geometry': [str(exc)]},
+            ) from exc
+        return success({
+            'configured': True,
+            'geometry': area.geometry,
+            'version': area.version,
+            'updated_at': _utc(area.updated_at),
+        })
 
 
 class ComplaintReviewView(APIView):
@@ -607,14 +1005,17 @@ class ComplaintNoteCreateView(APIView):
         }, status=status.HTTP_201_CREATED)
 
 
-def _audit_sensitive(admin, target_id, reason, *, outcome, complaint=None, emergency=None):
+def _audit_sensitive(admin, target_id, reason, *, outcome, field=None, complaint=None, emergency=None):
+    metadata = {'outcome': outcome}
+    if field is not None:
+        metadata['field'] = field
     return AdminAuditLog.objects.create(
         admin_id=admin.pk,
         action=AdminAuditLog.Action.SENSITIVE_ACCESS,
         target_type=AdminAuditLog.TargetType.USER,
         target_id=target_id,
         reason=reason,
-        metadata={'outcome': outcome},
+        metadata=metadata,
         complaint=complaint,
         emergency_report=emergency,
     )
@@ -636,8 +1037,8 @@ class SensitiveAccessView(APIView):
         if not supplied_exactly_one:
             fields['complaint_id'] = ['Supply exactly one incident reference.']
         field_name = request.data.get('field')
-        if field_name not in {'phone', 'gender'}:
-            fields['field'] = ['Choose one permitted field.']
+        if field_name not in {'phone', 'gender', 'location'}:
+            fields['field'] = ['Choose phone, gender, or incident location history.']
         reason = request.data.get('reason')
         if not isinstance(reason, str) or not reason.strip():
             fields['reason'] = ['Must be non-empty.']
@@ -659,7 +1060,7 @@ class SensitiveAccessView(APIView):
                     request.user,
                     target_id,
                     reason.strip() if isinstance(reason, str) and reason.strip() else 'Invalid sensitive-access request',
-                    outcome='FAILED',
+                    outcome='FAILED', field=field_name if field_name in {'phone', 'gender', 'location'} else None,
                 )
             raise ContractError('The request contains invalid fields.', code='VALIDATION_ERROR', fields=fields)
 
@@ -693,7 +1094,7 @@ class SensitiveAccessView(APIView):
                     request.user,
                     target_id,
                     reason.strip(),
-                    outcome='FAILED',
+                    outcome='FAILED', field=field_name,
                 )
             raise NotFound()
         if not eligible:
@@ -702,7 +1103,7 @@ class SensitiveAccessView(APIView):
                     request.user,
                     target_id,
                     reason.strip(),
-                    outcome='DENIED',
+                    outcome='DENIED', field=field_name,
                     complaint=complaint,
                     emergency=emergency,
                 )
@@ -713,9 +1114,38 @@ class SensitiveAccessView(APIView):
                 request.user,
                 target_id,
                 reason.strip(),
-                outcome='GRANTED',
+                outcome='GRANTED', field=field_name,
                 complaint=complaint,
                 emergency=emergency,
             )
-            selected_value = UserAccount.objects.filter(pk=target_id).values_list(field_name, flat=True).get()
-        return success({field_name: selected_value})
+            if field_name == 'location':
+                if complaint is not None:
+                    ride_ids = [complaint.ride_request_id]
+                else:
+                    incident_ride_ids = list(EmergencyReportRide.objects.filter(
+                        emergency_report_id=emergency.pk,
+                    ).values_list('ride_request_id', flat=True))
+                    pool = Pool.objects.filter(pk=emergency.pool_id).only('driver_id').first()
+                    if pool is not None and target_id == pool.driver_id:
+                        ride_ids = incident_ride_ids
+                    else:
+                        ride_ids = list(RideRequest.objects.filter(
+                            pk__in=incident_ride_ids, passenger_id=target_id,
+                        ).values_list('pk', flat=True))
+                selected_value = list(RideLocationSample.objects.filter(
+                    ride_request_id__in=ride_ids,
+                ).order_by('device_sampled_at', 'ride_request_id', 'sequence').values(
+                    'ride_request_id', 'latitude', 'longitude', 'accuracy_m',
+                    'device_sampled_at', 'received_at',
+                ))
+                selected_value = [{
+                    'ride_id': str(sample['ride_request_id']),
+                    'latitude': float(sample['latitude']),
+                    'longitude': float(sample['longitude']),
+                    'accuracy_m': float(sample['accuracy_m']),
+                    'sampled_at': _utc(sample['device_sampled_at']),
+                    'received_at': _utc(sample['received_at']),
+                } for sample in selected_value]
+            else:
+                selected_value = UserAccount.objects.filter(pk=target_id).values_list(field_name, flat=True).get()
+        return success({'location_history': selected_value} if field_name == 'location' else {field_name: selected_value})

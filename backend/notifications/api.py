@@ -11,6 +11,7 @@ from api.exceptions import ContractError
 from api.pagination import cursor_page
 from api.permissions import ContractAccessPermission, FULL
 from api.responses import success
+from safety.models import EmergencyReport, EmergencyReportRide
 from .models import Notification
 
 
@@ -21,7 +22,7 @@ def _timestamp(value):
 
 
 def _notification_data(notification):
-    return {
+    data = {
         'id': str(notification.pk),
         'type': notification.type,
         'pool_id': str(notification.pool_id) if notification.pool_id is not None else None,
@@ -29,6 +30,16 @@ def _notification_data(notification):
         'created_at': _timestamp(notification.created_at),
         'read_at': _timestamp(notification.read_at),
     }
+    if notification.type == Notification.Type.TRIP_INTERRUPTED and notification.ride_request_id is not None:
+        report_ids = EmergencyReportRide.objects.filter(
+            ride_request_id=notification.ride_request_id,
+        ).values_list('emergency_report_id', flat=True)
+        data['emergency_categories'] = list(
+            EmergencyReport.objects.filter(pk__in=report_ids)
+            .order_by('created_at', 'pk')
+            .values_list('category', flat=True)
+        )
+    return data
 
 
 class NotificationListView(APIView):

@@ -37,12 +37,14 @@ STAGE1_TABLES = {
     'emergency_report_ride', 'driver_complaint', 'complaint_note', 'notification',
     'admin_audit_log', 'security_event',
 }
+PHASE2_TABLES = {'service_area', 'ride_location_sample'}
 DELETE_ALLOWED = {
     'security_event', 'notification', 'otp_challenge', 'login_ip_state',
-    'rate_limit_counter', 'gender_change_history',
+    'rate_limit_counter', 'gender_change_history', 'ride_location_sample',
 }
 APPEND_ONLY = {
     'admin_audit_log', 'ride_status_history', 'emergency_completion_proposal_action',
+    'ride_location_sample',
 }
 TRIGGERS = {
     'trg_t1_user', 'trg_t1_vehicle', 'trg_t1_ride', 'trg_t1_pool', 'trg_t1_membership',
@@ -66,6 +68,8 @@ REQUIRED_CHECKS = {
     'ck_h3_reason', 'ck_c1_decision_state', 'ck_c2_note_nonblank',
     'ck_audit_action_target', 'ck_audit_incident_refs', 'ck_s2_event_counts',
     'ck_audit_no_incident_ref',
+    'ck_service_area_singleton', 'ck_service_area_version',
+    'ck_location_lat', 'ck_location_lng', 'ck_location_accuracy', 'ck_location_sequence',
 }
 
 
@@ -92,6 +96,7 @@ def verify_catalog():
         cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         tables = {row[0] for row in cursor.fetchall()}
         assert STAGE1_TABLES <= tables, f'missing Stage 1 tables: {sorted(STAGE1_TABLES - tables)}'
+        assert PHASE2_TABLES <= tables, f'missing Phase 2 tables: {sorted(PHASE2_TABLES - tables)}'
         assert 'auth_user' not in tables, 'legacy auth_user table exists despite custom user model'
 
         cursor.execute(
@@ -105,7 +110,7 @@ def verify_catalog():
         )
         fk_count, restrict_count, composite_count = cursor.fetchone()
         assert fk_count == 31, f'expected 31 Stage 1 FKs, found {fk_count}'
-        assert restrict_count == 31, f'expected all 31 FKs to use ON DELETE RESTRICT, found {restrict_count}'
+        assert restrict_count == 31, f'expected all 31 Stage 1 FKs to use ON DELETE RESTRICT, found {restrict_count}'
         assert composite_count == 9, f'expected 9 composite FKs, found {composite_count}'
 
         cursor.execute(
@@ -131,7 +136,7 @@ def verify_catalog():
             expected = {'SELECT', 'INSERT', 'UPDATE'}
             if table in APPEND_ONLY:
                 expected = {'SELECT', 'INSERT'}
-            elif table in DELETE_ALLOWED:
+            if table in DELETE_ALLOWED:
                 expected.add('DELETE')
             for privilege in ('SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE'):
                 cursor.execute('SELECT has_table_privilege(current_user, %s, %s)', (f'public.{table}', privilege))

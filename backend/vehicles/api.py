@@ -27,7 +27,9 @@ def _validate_vehicle_fields(data, *, partial=False):
     errors = {}
     if extra:
         errors['non_field_errors'] = ['Unsupported fields.']
-    required = allowed if not partial else set(data)
+    # Vehicle model labels are optional. The database column is non-nullable,
+    # so an omitted or blank label is stored as an empty string.
+    required = (allowed - {'model_name'}) if not partial else set(data)
     for key in required:
         if key not in data:
             errors[key] = ['Required.']
@@ -36,10 +38,12 @@ def _validate_vehicle_fields(data, *, partial=False):
         errors['vehicle_type'] = ['Unsupported vehicle type.']
     if 'model_name' in values:
         value = values['model_name']
-        if not isinstance(value, str) or not value.strip() or len(value) > 100:
-            errors['model_name'] = ['Must be a non-empty string of at most 100 characters.']
+        if not isinstance(value, str) or len(value) > 100:
+            errors['model_name'] = ['Must be a string of at most 100 characters.']
         else:
             values['model_name'] = value.strip()
+    elif not partial:
+        values['model_name'] = ''
     if 'ac_type' in values and values['ac_type'] not in Vehicle.ACType.values:
         errors['ac_type'] = ['Unsupported AC type.']
     if 'capacity' in values:

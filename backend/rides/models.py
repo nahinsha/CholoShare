@@ -33,6 +33,8 @@ class RideRequest(models.Model):
     destination_address = models.CharField(max_length=255, null=True, blank=True)
     locations_cleared_at = models.DateTimeField(null=True, blank=True)
     distance_m = models.IntegerField()
+    route_duration_s = models.IntegerField(null=True, blank=True)
+    route_geometry = models.JSONField(null=True, blank=True)
     vehicle_preference = models.CharField(max_length=11)
     ac_preference = models.CharField(max_length=14)
     pool_preference = models.CharField(max_length=11, default='ANY')
@@ -133,6 +135,9 @@ class Pool(models.Model):
     closed_by_user = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.PROTECT, db_column='closed_by_user_id', related_name='closed_pools')
     closed_reason = models.CharField(max_length=255, null=True, blank=True)
     updated_at = models.DateTimeField(db_default=Now())
+    route_geometry = models.JSONField(null=True, blank=True)
+    route_stops = models.JSONField(null=True, blank=True)
+    route_distance_m = models.IntegerField(null=True, blank=True)
 
     class Meta:
         db_table = 'pool'
@@ -245,4 +250,49 @@ class RideStatusHistory(models.Model):
             models.CheckConstraint(condition=~Q(to_status='CANCELLED') | Q(actor_type__in=['PASSENGER', 'ADMIN', 'SYSTEM']), name='ck_h4_cancel_actor'),
             models.CheckConstraint(condition=~Q(from_status='STARTED', to_status='CANCELLED') | Q(actor_type='ADMIN'), name='ck_h4_started_cancel_admin'),
             models.CheckConstraint(condition=~Q(from_status='INTERRUPTED', to_status='CANCELLED') | Q(actor_type__in=['PASSENGER', 'ADMIN', 'SYSTEM']), name='ck_h4_interrupted_cancel_actor'),
+        ]
+
+
+class ServiceArea(models.Model):
+    """The Admin-managed Phase 2 service boundary (one active boundary)."""
+
+    id = models.SmallIntegerField(primary_key=True, default=1, editable=False)
+    geometry = models.JSONField()
+    version = models.PositiveIntegerField(default=1)
+    updated_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    updated_at = models.DateTimeField(db_default=Now())
+
+    class Meta:
+        db_table = 'service_area'
+        constraints = [
+            models.CheckConstraint(condition=Q(id=1), name='ck_service_area_singleton'),
+            models.CheckConstraint(condition=Q(version__gte=1), name='ck_service_area_version'),
+        ]
+
+
+class RideLocationSample(models.Model):
+    """Precise, short-lived location samples scoped to an assigned ride."""
+
+    ride_request = models.ForeignKey(RideRequest, on_delete=models.PROTECT)
+    pool = models.ForeignKey(Pool, on_delete=models.PROTECT)
+    driver = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT)
+    latitude = models.DecimalField(max_digits=8, decimal_places=5)
+    longitude = models.DecimalField(max_digits=8, decimal_places=5)
+    accuracy_m = models.DecimalField(max_digits=7, decimal_places=2)
+    device_sampled_at = models.DateTimeField()
+    sequence = models.BigIntegerField()
+    received_at = models.DateTimeField(db_default=Now())
+
+    class Meta:
+        db_table = 'ride_location_sample'
+        indexes = [
+            models.Index(fields=['ride_request', '-received_at'], name='ix_location_ride_received'),
+            models.Index(fields=['received_at'], name='ix_location_retention'),
+        ]
+        constraints = [
+            models.UniqueConstraint(fields=['ride_request', 'sequence'], name='uq_location_ride_sequence'),
+            models.CheckConstraint(condition=Q(latitude__gte=-90, latitude__lte=90), name='ck_location_lat'),
+            models.CheckConstraint(condition=Q(longitude__gte=-180, longitude__lte=180), name='ck_location_lng'),
+            models.CheckConstraint(condition=Q(accuracy_m__gt=0, accuracy_m__lte=100), name='ck_location_accuracy'),
+            models.CheckConstraint(condition=Q(sequence__gte=1), name='ck_location_sequence'),
         ]

@@ -1,6 +1,7 @@
 from datetime import timedelta, timezone as datetime_timezone
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.exceptions import NotFound
@@ -19,6 +20,7 @@ from api.permissions import (
 from api.responses import success
 from notifications.models import Notification
 from rides.models import Pool, PoolMembership, RideRequest, RideStatusHistory
+from rides.location_services import completion_location_flag
 from rides.api import _project_pool_status
 from vehicles.models import Vehicle
 from api.exceptions import ContractError
@@ -62,17 +64,35 @@ class EmergencyDetailView(APIView):
     permission_classes = [EmergencyDetailPermission]
 
     def get(self, request, report_id):
-        report = EmergencyReport.objects.filter(pk=report_id).first()
+        report = EmergencyReport.objects.select_related('resolved_by').filter(pk=report_id).first()
         if report is None:
             raise NotFound()
 
         user = request.user
         if user.role == UserAccount.Role.ADMIN:
+            linked_ride_ids = EmergencyReportRide.objects.filter(
+                emergency_report_id=report.pk,
+            ).values_list('ride_request_id', flat=True)
+            related_rides = RideRequest.objects.filter(
+                pk__in=linked_ride_ids,
+            ).select_related('passenger').order_by('pk')
             return success({
                 'id': str(report.pk),
                 'category': report.category,
                 'status': 'RESOLVED' if report.resolved_at is not None else 'OPEN',
                 'description': report.description,
+                'created_at': _timestamp(report.created_at),
+                'resolved_at': _timestamp(report.resolved_at),
+                'resolved_by': ({
+                    'id': str(report.resolved_by_id),
+                    'full_name': report.resolved_by.full_name,
+                } if report.resolved_by_id else None),
+                'related_rides': [{
+                    'ride_id': str(ride.pk),
+                    'status': ride.status,
+                    'passenger_id': str(ride.passenger_id),
+                    'passenger_name': ride.passenger.full_name,
+                } for ride in related_rides],
             })
         passenger_view = False
         restricted = access_mode(user) == TRIP_RESOLUTION
@@ -107,6 +127,37 @@ class EmergencyDetailView(APIView):
         if user.role == UserAccount.Role.DRIVER:
             data['description'] = report.description
         return success(data)
+
+
+class DriverEmergencyReportListView(APIView):
+    permission_classes = [ContractAccessPermission]
+    allowed_roles = (UserAccount.Role.DRIVER,)
+    allowed_modes = (FULL, TRIP_RESOLUTION)
+
+    def get(self, request):
+        if set(request.query_params) - {'cursor', 'limit'} or any(
+            len(request.query_params.getlist(key)) != 1 for key in request.query_params
+        ):
+            raise ContractError(
+                'The request contains unsupported query parameters.',
+                code='VALIDATION_ERROR',
+                fields={'query_params': ['Only cursor and limit are accepted.']},
+            )
+        mode = access_mode(request.user)
+        driver_pools = Pool.objects.filter(driver_id=request.user.pk)
+        if mode == TRIP_RESOLUTION:
+            driver_pools = driver_pools.filter(status__in=(Pool.Status.STARTED, Pool.Status.INTERRUPTED))
+        reports = EmergencyReport.objects.filter(
+            Q(pool_id__in=driver_pools.values('pk'))
+            | (Q(reported_by_id=request.user.pk) if mode == FULL else Q(pk__in=[]))
+        )
+        rows, next_cursor = cursor_page(reports, request, timestamp_field='created_at')
+        return success([{
+            'id': str(row.pk),
+            'category': row.category,
+            'status': 'RESOLVED' if row.resolved_at is not None else 'OPEN',
+            'created_at': _timestamp(row.created_at),
+        } for row in rows], meta={'next_cursor': next_cursor})
 
 
 def _ride_id_from_request(request):
@@ -480,8 +531,8 @@ class EmergencyCompletionProposalConfirmView(APIView):
                 ride.status = RideRequest.Status.COMPLETED
                 ride.interrupted_at = None
                 ride.ended_at = now
-                ride.completion_flagged_at = now
-                ride.completion_flag_code = 'LOCATION_UNVERIFIED'
+                ride.completion_flag_code = completion_location_flag(ride, now=now)
+                ride.completion_flagged_at = now if ride.completion_flag_code else None
                 ride.updated_at = now
                 ride.save(update_fields=[
                     'status', 'interrupted_at', 'ended_at', 'completion_flagged_at',

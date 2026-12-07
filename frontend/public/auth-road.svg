@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 340" fill="none" preserveAspectRatio="xMidYMax meet">
+  <defs>
+    <linearGradient id="sky" x1="720" y1="0" x2="720" y2="240" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#fff" stop-opacity="0"/>
+      <stop offset="1" stop-color="#edf3fb"/>
+    </linearGradient>
+    <linearGradient id="road" x1="720" y1="168" x2="720" y2="340" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e5ebf3" stop-opacity=".35"/>
+      <stop offset="1" stop-color="#e1e8f1" stop-opacity=".92"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 78h1440v162H0z"/>
+  <path fill="#dbe4ef" fill-opacity=".65" d="M0 210c66-31 112-24 171 0 58-31 122-30 182 0 81-43 153-30 214 0 69-26 123-25 192 0 67-36 146-33 214 0 71-32 132-27 196 0 71-36 162-25 271 2v51H0z"/>
+  <path fill="#f8fafc" fill-opacity=".8" d="M0 224c56-27 118-17 164 0 55-20 96-16 143 0 80-30 132-19 189 0 62-23 120-18 181 0 78-27 137-19 195 0 65-22 123-14 179 0 87-32 180-18 250 1v36H0z"/>
+  <path fill="url(#road)" d="M0 235h1440v105H0z"/>
+  <path stroke="#fff" stroke-opacity=".82" stroke-width="3" d="M0 251h1440M0 311h1440"/>
+  <path stroke="#fff" stroke-opacity=".9" stroke-width="5" stroke-dasharray="38 30" d="M716 249v91"/>
+  <path stroke="#fff" stroke-opacity=".75" stroke-width="3" d="m450 236-154 104m694-104 154 104M182 236 0 300m1076-64 182 64"/>
+
+  <g opacity=".72" stroke="#8290a1" stroke-linecap="round" stroke-linejoin="round">
+    <path fill="#8997a8" stroke-width="3" d="m67 225 11-30c4-11 14-18 26-18h85c12 0 23 6 29 17l18 31 18 9v29H50v-22c0-8 6-15 17-16Z"/>
+    <path fill="#dfe5ec" stroke-width="2" d="m91 220 9-22c2-5 7-8 13-8h31v30H91Zm61-30h34c7 0 13 4 17 10l13 20h-64v-30Z"/>
+    <path fill="#d8e0e9" stroke-width="2" d="M50 234h204v20H50z"/>
+    <path fill="#fafbfd" stroke-width="3" d="M84 257a17 17 0 1 0 34 0 17 17 0 0 0-34 0Zm116 0a17 17 0 1 0 34 0 17 17 0 0 0-34 0Z"/>
+    <path stroke="#8290a1" stroke-width="3" d="M98 257a3 3 0 1 0 6 0 3 3 0 0 0-6 0Zm116 0a3 3 0 1 0 6 0 3 3 0 0 0-6 0Z"/>
+  </g>
+
+  <g opacity=".76" stroke="#687789" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="1197" cy="260" r="16" stroke-width="4"/>
+    <circle cx="1264" cy="260" r="16" stroke-width="4"/>
+    <path stroke-width="7" d="m1197 260 27-31 22 31h18m-40-31h-21l-13 17m34-17 10-17m-22 2 16 5"/>
+    <path fill="#687789" stroke-width="3" d="M1211 187c7-14 22-20 33-11 9 7 13 19 10 32l-4 20-24-5 4-20-21 12-10 24-13-5 11-32 14-15Z"/>
+    <path stroke-width="8" d="m1217 223-18 23m45-20 17 18"/>
+    <circle cx="1243" cy="169" r="9" fill="#687789" stroke-width="2"/>
+  </g>
+</svg>

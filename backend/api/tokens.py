@@ -4,15 +4,80 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.core import signing
 from django.db import transaction
+from django.utils import timezone
 from rest_framework.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.exceptions import TokenBackendError, TokenError
 from rest_framework_simplejwt.settings import api_settings
-from rest_framework_simplejwt.exceptions import TokenError
-from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.exceptions import TokenBackendError
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+from rest_framework_simplejwt.state import token_backend
+from rest_framework_simplejwt.tokens import AccessToken, RefreshToken
+from rest_framework_simplejwt.utils import datetime_from_epoch
+
+
+def _ensure_session_marker(user, session_id, expires_at):
+    marker = OutstandingToken.objects.filter(jti=session_id).first()
+    if marker:
+        if marker.user_id != user.pk:
+            raise AuthenticationFailed('The refresh session is no longer valid.')
+        if marker.expires_at < datetime_from_epoch(expires_at):
+            marker.expires_at = datetime_from_epoch(expires_at)
+            marker.save(update_fields=['expires_at'])
+        return marker
+
+    # Reuse SimpleJWT's outstanding-token and blacklist tables as a stable
+    # per-session revocation marker; no account-wide version bump or new table.
+    marker_token = AccessToken.for_user(user)
+    marker_token['jti'] = session_id
+    marker_token['token_type'] = 'session'
+    marker_token['exp'] = expires_at
+    return OutstandingToken.objects.create(
+        user=user,
+        jti=session_id,
+        token=str(marker_token),
+        created_at=timezone.now(),
+        expires_at=datetime_from_epoch(expires_at),
+    )
+
+
+def session_is_blacklisted(session_id, user_id):
+    if not session_id:
+        return False
+    return BlacklistedToken.objects.filter(
+        token__jti=session_id,
+        token__user_id=user_id,
+    ).exists()
+
+
+def blacklist_session(refresh, user):
+    session_id = refresh.get('session_id')
+    if not session_id:
+        marker_token = AccessToken.for_user(user)
+        session_id = marker_token['jti']
+        refresh['session_id'] = session_id
+    marker = _ensure_session_marker(user, session_id, refresh['exp'])
+    BlacklistedToken.objects.get_or_create(token=marker)
+    refresh.blacklist()
+
+
+def refresh_for_logout(raw_token):
+    # Validate signature and expiry while allowing a refresh token already
+    # blacklisted by a concurrent rotation to identify its session family.
+    try:
+        payload = token_backend.decode(raw_token, verify=True)
+    except TokenBackendError as exc:
+        raise TokenError('The refresh session is invalid.') from exc
+    if payload.get(api_settings.TOKEN_TYPE_CLAIM) != 'refresh':
+        raise TokenError('A refresh token is required.')
+    return RefreshToken(raw_token, verify=False)
 
 
 def issue_session(user):
     refresh = RefreshToken.for_user(user)
     refresh['token_version'] = user.token_version
+    marker_token = AccessToken.for_user(user)
+    refresh['session_id'] = marker_token['jti']
+    _ensure_session_marker(user, refresh['session_id'], refresh['exp'])
     access = refresh.access_token
     return str(access), str(refresh)
 
@@ -32,6 +97,14 @@ def rotate_refresh(raw_token):
                 raise AuthenticationFailed('The refresh session is no longer valid.')
             if refresh.get('token_version') != user.token_version:
                 raise AuthenticationFailed('The refresh session is no longer valid.')
+            session_id = refresh.get('session_id')
+            if session_id and session_is_blacklisted(session_id, user.pk):
+                raise AuthenticationFailed('The refresh session is no longer valid.')
+            if not session_id:
+                marker_token = AccessToken.for_user(user)
+                session_id = marker_token['jti']
+                refresh['session_id'] = session_id
+            _ensure_session_marker(user, session_id, refresh['exp'])
             if not user.is_active or user.status == 'ANONYMIZED':
                 raise AuthenticationFailed('The refresh session is no longer valid.')
             if user.role in {'PASSENGER', 'DRIVER'} and user.phone_verified_at is None:
@@ -41,6 +114,8 @@ def rotate_refresh(raw_token):
                     refresh.blacklist()
                 refresh.set_jti()
                 refresh.set_exp()
+                refresh.outstand()
+            _ensure_session_marker(user, session_id, refresh['exp'])
             access = refresh.access_token
             access['token_version'] = user.token_version
             return user, str(access), str(refresh)
@@ -83,7 +158,7 @@ def set_refresh_cookie(response, token):
         token,
         max_age=int(settings.SIMPLE_JWT['REFRESH_TOKEN_LIFETIME'].total_seconds()),
         httponly=True,
-        secure=True,
+        secure=settings.REFRESH_COOKIE_SECURE,
         samesite='Lax',
         path='/api/v1/auth/',
     )

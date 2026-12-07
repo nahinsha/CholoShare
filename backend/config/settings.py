@@ -21,6 +21,7 @@ PROJECT_ROOT = BASE_DIR.parent
 env = environ.Env(
     DJANGO_DEBUG=(bool, False),
     DJANGO_ALLOWED_HOSTS=(list, ['localhost', '127.0.0.1']),
+    DJANGO_CSRF_TRUSTED_ORIGINS=(list, []),
     DJANGO_TIME_ZONE=(str, 'UTC'),
     DB_PORT=(int, 5432),
     DB_USE_MIGRATION_ROLE=(bool, False),
@@ -49,6 +50,7 @@ OTP_DEVELOPMENT_SINK_ENABLED = env.bool(
 )
 
 ALLOWED_HOSTS = env('DJANGO_ALLOWED_HOSTS')
+CSRF_TRUSTED_ORIGINS = env('DJANGO_CSRF_TRUSTED_ORIGINS')
 
 
 # Application definition
@@ -144,6 +146,7 @@ OSRM_BASE_URL = env('OSRM_BASE_URL', default='')
 LOCATION_PROVIDER_USER_AGENT = env('LOCATION_PROVIDER_USER_AGENT', default='')
 LOCATION_PROVIDER_MIN_INTERVAL_SECONDS = env('LOCATION_PROVIDER_MIN_INTERVAL_SECONDS', default=0)
 LOCATION_PROVIDER_APPROVED_FOR_PRODUCTION = env.bool('LOCATION_PROVIDER_APPROVED_FOR_PRODUCTION', default=False)
+CHOLOSHARE_MATCHING_PHASE = env('CHOLOSHARE_MATCHING_PHASE', default='PHASE2').upper()
 # JSON object: zone IDs "0", "1", "2", each with latitude/longitude.
 # Values must be supplied from approved coordinates; no defaults are guessed.
 PHASE1_ZONE_CENTERS_JSON = env('PHASE1_ZONE_CENTERS_JSON', default='')
@@ -179,7 +182,8 @@ USE_I18N = True
 
 USE_TZ = True
 
-CSRF_COOKIE_SECURE = True
+CSRF_COOKIE_SECURE = not DEBUG
+REFRESH_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SAMESITE = 'Lax'
 
 
