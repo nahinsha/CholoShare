@@ -82,6 +82,7 @@ form { display: grid; gap: 13px; }
 .check-field input { width: 17px; height: 17px; margin: 0; accent-color: #111; }
 .search-line { display: grid; grid-template-columns: 1fr auto; align-items: end; gap: 8px; }
 .search-line .field { min-width: 0; }
+.place-loading { padding: 11px 10px; color: #777; font-size: 12px; }
 .place-results { display: grid; max-height: 245px; overflow: auto; margin-top: 10px; border: 1px solid #eee; border-radius: 6px; }
 .place { display: grid; gap: 4px; padding: 10px; border: 0; border-bottom: 1px solid #eee; background: #fff; color: #222; text-align: left; }
 .place:last-child { border-bottom: 0; }

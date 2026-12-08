@@ -403,6 +403,7 @@ function RideRequest({ run, busy, activeRide, ridesLoading }) {
   const [activeTarget, setActiveTarget] = useState(null)
   const [reviewing, setReviewing] = useState(false)
   const submitInFlight = useRef(false)
+  const autocompleteRequest = useRef({ pickup: 0, destination: 0 })
   const [requestResult, setRequestResult] = useState(null)
   const [showRequestResult, setShowRequestResult] = useState(false)
   const displayedRide = requestResult?.id && String(requestResult.id) === String(activeRide?.id) ? requestResult : requestResult || activeRide
@@ -419,6 +420,61 @@ function RideRequest({ run, busy, activeRide, ridesLoading }) {
     setForm((old) => ({ ...old, [key]: value }))
   }
   useEffect(() => {
+    const query = form.pickupQuery.trim()
+    const requestId = ++autocompleteRequest.current.pickup
+    if (form.pickup || query.length < 3) {
+      setResults((old) => ({ ...old, pickup: [] }))
+      setSearching((old) => ({ ...old, pickup: false }))
+      setSearched((old) => ({ ...old, pickup: false }))
+      return undefined
+    }
+    setResults((old) => ({ ...old, pickup: [] }))
+    setSearching((old) => ({ ...old, pickup: true }))
+    setSearched((old) => ({ ...old, pickup: true }))
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await api(`/locations/search/?q=${encodeURIComponent(query)}`)
+        if (autocompleteRequest.current.pickup === requestId) setResults((old) => ({ ...old, pickup: unwrapList(data) }))
+      } catch {
+        if (autocompleteRequest.current.pickup === requestId) setResults((old) => ({ ...old, pickup: [] }))
+      } finally {
+        if (autocompleteRequest.current.pickup === requestId) setSearching((old) => ({ ...old, pickup: false }))
+      }
+    }, 500)
+    return () => {
+      window.clearTimeout(timer)
+      if (autocompleteRequest.current.pickup === requestId) autocompleteRequest.current.pickup += 1
+    }
+  }, [form.pickupQuery, form.pickup])
+
+  useEffect(() => {
+    const query = form.destQuery.trim()
+    const requestId = ++autocompleteRequest.current.destination
+    if (form.destination || query.length < 3) {
+      setResults((old) => ({ ...old, destination: [] }))
+      setSearching((old) => ({ ...old, destination: false }))
+      setSearched((old) => ({ ...old, destination: false }))
+      return undefined
+    }
+    setResults((old) => ({ ...old, destination: [] }))
+    setSearching((old) => ({ ...old, destination: true }))
+    setSearched((old) => ({ ...old, destination: true }))
+    const timer = window.setTimeout(async () => {
+      try {
+        const data = await api(`/locations/search/?q=${encodeURIComponent(query)}`)
+        if (autocompleteRequest.current.destination === requestId) setResults((old) => ({ ...old, destination: unwrapList(data) }))
+      } catch {
+        if (autocompleteRequest.current.destination === requestId) setResults((old) => ({ ...old, destination: [] }))
+      } finally {
+        if (autocompleteRequest.current.destination === requestId) setSearching((old) => ({ ...old, destination: false }))
+      }
+    }, 500)
+    return () => {
+      window.clearTimeout(timer)
+      if (autocompleteRequest.current.destination === requestId) autocompleteRequest.current.destination += 1
+    }
+  }, [form.destQuery, form.destination])
+  useEffect(() => {
     if (!requestResult?.id || ['COMPLETED', 'CANCELLED'].includes(requestResult.status)) return undefined
     let active = true
     const refreshRide = () => api(`/rides/${requestResult.id}/`).then((data) => { if (active) setRequestResult(data) }).catch(() => {})
@@ -428,9 +484,11 @@ function RideRequest({ run, busy, activeRide, ridesLoading }) {
   }, [requestResult?.id, requestResult?.status])
   const search = async (which) => {
     const query = which === 'pickup' ? form.pickupQuery : form.destQuery
+    const requestId = ++autocompleteRequest.current[which]
     setSearching((old) => ({ ...old, [which]: true }))
     setSearched((old) => ({ ...old, [which]: false }))
     const data = await run(() => api(`/locations/search/?q=${encodeURIComponent(query)}`))
+    if (autocompleteRequest.current[which] !== requestId) return
     setSearching((old) => ({ ...old, [which]: false }))
     if (data) { setResults((old) => ({ ...old, [which]: unwrapList(data) })); setSearched((old) => ({ ...old, [which]: true })); setProviderError('') }
   }
@@ -484,12 +542,12 @@ function RideRequest({ run, busy, activeRide, ridesLoading }) {
           <Card title="Pickup" className="ride-location-card">
             <div className="ride-search-row"><Field label="Search pickup" value={form.pickupQuery} onChange={(v) => patch('pickupQuery', v)} placeholder="Search a place" /><button type="button" className="ride-clear" aria-label="Clear pickup" onClick={() => patch('pickupQuery', '')} disabled={!form.pickupQuery}>×</button><button type="button" className="secondary ride-search-button" onClick={() => search('pickup')} disabled={busy}>{searching.pickup ? 'Searching…' : 'Search'}</button></div>
             {form.pickup && <div className="ride-selected-place"><i className="pickup-dot" /><strong>{form.pickup.label || `${form.pickup.latitude.toFixed(5)}, ${form.pickup.longitude.toFixed(5)}`}</strong></div>}
-            {!form.pickup && <PlaceResults rows={results.pickup} onSelect={(point) => setPoint('pickup', point)} selected={form.pickup} searched={searched.pickup} />}
+            {!form.pickup && <PlaceResults rows={results.pickup} onSelect={(point) => setPoint('pickup', point)} selected={form.pickup} searched={searched.pickup} searching={searching.pickup} />}
           </Card>
           <Card title="Destination" className="ride-location-card">
             <div className="ride-search-row"><Field label="Search destination" value={form.destQuery} onChange={(v) => patch('destQuery', v)} placeholder="Search a place" /><button type="button" className="ride-clear" aria-label="Clear destination" onClick={() => patch('destQuery', '')} disabled={!form.destQuery}>×</button><button type="button" className="secondary ride-search-button" onClick={() => search('destination')} disabled={busy}>{searching.destination ? 'Searching…' : 'Search'}</button></div>
             {form.destination && <div className="ride-selected-place"><i className="destination-dot" /><strong>{form.destination.label || `${form.destination.latitude.toFixed(5)}, ${form.destination.longitude.toFixed(5)}`}</strong></div>}
-            {!form.destination && <PlaceResults rows={results.destination} onSelect={(point) => setPoint('destination', point)} selected={form.destination} searched={searched.destination} />}
+            {!form.destination && <PlaceResults rows={results.destination} onSelect={(point) => setPoint('destination', point)} selected={form.destination} searched={searched.destination} searching={searching.destination} />}
           </Card>
           {providerError && <p className="inline-error" role="alert">{providerError}</p>}
           <Card title="Map and route preview" className="ride-route-card">
@@ -514,7 +572,12 @@ function RideRequest({ run, busy, activeRide, ridesLoading }) {
 
 }
 
-function PlaceResults({ rows, onSelect, selected, searched }) { if (!searched) return null; if (!rows.length) return <Empty text="No matching places found." />; return <div className="place-results">{rows.map((row, i) => <button type="button" className={selected?.label === row.label ? 'place selected' : 'place'} onClick={() => onSelect(row)} key={`${row.label}-${i}`}><strong>{row.label}</strong><small>{row.latitude.toFixed(5)}, {row.longitude.toFixed(5)}</small></button>)}</div> }
+function PlaceResults({ rows, onSelect, selected, searched, searching }) {
+  if (!searched) return null
+  if (searching && !rows.length) return <div className="place-results"><div className="place-loading">Searching suggestions?</div></div>
+  if (!rows.length) return <Empty text="No matching places found." />
+  return <div className="place-results">{rows.map((row, i) => <button type="button" className={selected?.label === row.label ? 'place selected' : 'place'} onClick={() => onSelect(row)} key={`${row.label}-${i}`}><strong>{row.label}</strong><small>{row.latitude.toFixed(5)}, {row.longitude.toFixed(5)}</small></button>)}</div>
+}
 
 function PassengerRides({ run, busy, refreshKey, rideTarget }) {
   const state = useLoad(() => apiAll('/rides/'), [refreshKey])
