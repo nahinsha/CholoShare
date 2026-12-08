@@ -43,6 +43,51 @@ CholoShare is a smart ride-pooling platform designed to connect passengers trave
 
 Feature availability depends on configuration and implementation status. Registered API routes do not by themselves establish production readiness.
 
+## Application Screenshots
+
+### Login & Authentication
+
+<p align="center">
+  <img src="screenshots/login-authentication.jpeg" alt="CholoShare Login and Authentication" width="100%">
+</p>
+
+### Passenger Overview
+
+<p align="center">
+  <img src="screenshots/passenger-overview.jpeg" alt="Passenger Overview" width="100%">
+</p>
+
+### Request a Ride
+
+<p align="center">
+  <img src="screenshots/request-ride-1.jpeg" alt="Ride Request - Pickup and Destination" width="49%">
+  <img src="screenshots/request-ride-2.jpeg" alt="Ride Request - Route and Fare" width="49%">
+</p>
+
+### Passenger Trips & History
+
+<p align="center">
+  <img src="screenshots/passenger-trips-history.jpeg" alt="Passenger Trips and History" width="100%">
+</p>
+
+### Admin Overview
+
+<p align="center">
+  <img src="screenshots/admin-overview.jpeg" alt="Admin Overview" width="100%">
+</p>
+
+### Driver Overview
+
+<p align="center">
+  <img src="screenshots/driver-overview.jpeg" alt="Driver Overview" width="100%">
+</p>
+
+### Driver Availability
+
+<p align="center">
+  <img src="screenshots/driver-availability.jpeg" alt="Driver Availability" width="100%">
+</p>
+
 ## Repository Structure
 
 ```text
